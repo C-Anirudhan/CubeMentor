@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#09090b" />
+    <title>CubeMentor · Camera</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #09090b;
+        color: #fafafa;
+        font: 16px system-ui;
+        min-height: 100svh;
+        display: grid;
+        place-items: center;
+      }
+      main {
+        width: min(94vw, 650px);
+        padding: 24px 0;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      header img {
+        width: 36px;
+      }
+      h1 {
+        font-size: 24px;
+        letter-spacing: -1px;
+      }
+      p {
+        line-height: 1.5;
+        color: #b4b4b9;
+      }
+      #frame {
+        position: relative;
+        background: #18181b;
+        border: 1px solid #303033;
+        border-radius: 18px;
+        overflow: hidden;
+        aspect-ratio: 4/3;
+        container-type: size;
+      }
+      video {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+      .guide {
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        width: min(100cqw, 100cqh);
+        height: min(100cqw, 100cqh);
+        pointer-events: none;
+      }
+      button {
+        background: #c1fc75;
+        color: #15210b;
+        font: 600 16px system-ui;
+        border: 0;
+        border-radius: 12px;
+        padding: 14px 22px;
+        width: 100%;
+      }
+      button:disabled {
+        opacity: 0.55;
+      }
+      small {
+        color: #c1fc75;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="/cube.svg" alt="" />
+        <h1>CubeMentor Camera</h1>
+      </header>
+      <div id="frame">
+        <video playsinline autoplay muted></video
+        ><img class="guide" src="/guide.svg" alt="Three-face alignment guide" />
+      </div>
+      <p>
+        Place the phone on a stand. Fit the top, front and right faces inside the guide. Keep this page
+        open during the solve.
+      </p>
+      <p><small role="status" id="status">Ready to pair</small></p>
+      <button id="connect">Connect rear camera</button>
+    </main>
+    <script>
+      const token = location.hash.slice(1),
+        button = document.querySelector('button'),
+        video = document.querySelector('video')
+      const status = document.getElementById('status')
+      let pc, stream
+      function closeCamera(message) {
+        if (pc) {
+          pc.onconnectionstatechange = null
+          pc.close()
+          pc = null
+        }
+        stream?.getTracks().forEach((t) => t.stop())
+        stream = null
+        video.srcObject = null
+        button.disabled = false
+        button.textContent = 'Connect rear camera'
+        status.textContent = message
+      }
+      function gather(peer) {
+        if (peer.iceGatheringState === 'complete') return Promise.resolve()
+        return new Promise((resolve, reject) => {
+          const check = () => {
+            if (peer.iceGatheringState === 'complete') {
+              clearTimeout(timer)
+              peer.removeEventListener('icegatheringstatechange', check)
+              resolve()
+            }
+          }
+          const timer = setTimeout(() => {
+            peer.removeEventListener('icegatheringstatechange', check)
+            reject(Error('Local ICE gathering timed out.'))
+          }, 10000)
+          peer.addEventListener('icegatheringstatechange', check)
+          check()
+        })
+      }
+      video.onloadedmetadata = () =>
+        (document.getElementById('frame').style.aspectRatio = video.videoWidth + '/' + video.videoHeight)
+      button.onclick = async () => {
+        if (pc) {
+          closeCamera('Camera disconnected')
+          return
+        }
+        button.disabled = true
+        try {
+          if (!token) throw Error('Scan the QR code displayed on the laptop.')
+          if (!navigator.mediaDevices)
+            throw Error('Install and trust the laptop camera certificate, then reopen the QR link.')
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+              frameRate: { ideal: 60, max: 60 },
+            },
+          })
+          video.srcObject = stream
+          pc = new RTCPeerConnection({ iceServers: [] })
+          const peer = pc
+          const track = stream.getVideoTracks()[0]
+          track.contentHint = 'motion'
+          peer.addTransceiver(track, {
+            direction: 'sendonly',
+            streams: [stream],
+            sendEncodings: [{ maxFramerate: 60, maxBitrate: 6000000 }],
+          })
+          peer.onconnectionstatechange = () => {
+            if (pc !== peer) return
+            if (peer.connectionState === 'connected') {
+              const s = stream.getVideoTracks()[0].getSettings()
+              status.textContent =
+                'Streaming · ' +
+                s.width +
+                ' × ' +
+                s.height +
+                ' · ' +
+                (s.frameRate?.toFixed(0) || '—') +
+                ' fps camera'
+              button.disabled = false
+              button.textContent = 'Disconnect camera'
+            }
+            if (['failed', 'disconnected', 'closed'].includes(peer.connectionState))
+              closeCamera('Connection ended. Tap to reconnect.')
+          }
+          status.textContent = 'Connecting to the studio…'
+          await peer.setLocalDescription(await peer.createOffer())
+          await gather(peer)
+          const r = await fetch('/api/mobile/offer', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify(peer.localDescription),
+          })
+          const answer = await r.json()
+          if (!r.ok) throw Error(answer.detail || 'Could not pair the camera.')
+          await peer.setRemoteDescription(answer)
+          setTimeout(() => {
+            if (pc === peer && peer.connectionState !== 'connected')
+              closeCamera('Connection timed out. Check Wi-Fi and the laptop firewall.')
+          }, 18000)
+        } catch (e) {
+          closeCamera(e.message)
+        }
+      }
+      window.addEventListener('pagehide', () => closeCamera('Camera disconnected'))
+    </script>
+  </body>
+</html>
