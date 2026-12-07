@@ -8,7 +8,8 @@ import numpy as np
 
 from backend.cube import SOLVED, VIEWS, PERMS, apply, inverse, shortest_recovery, turn
 from backend.cv_engine import (BASE, UNIT, Calibration, Tracker, classify_batch,
-                               classify_cpu, cv2, detect, patches, reconstruct)
+                               classify_cpu, cv2, detect, patches, reconstruct, box_faces,
+                               draw_sticker_dots, MARKER_BGR, cube_box, sample_grid)
 from backend.session import Session
 
 
@@ -32,7 +33,134 @@ def render(state, pose=(0, 2, 1)):
 
 
 class VisionTests(unittest.TestCase):
-    def test_one_face_two_hidden_stickers_and_two_frame_debounce(self):
+    def test_missing_right_face_junction_and_preview_dots(self):
+        frame = render(turn(SOLVED, "U"))
+        pixels = frame.to_ndarray(format="bgr24")
+        cv2.circle(pixels, (309, 210), 16, (0, 0, 0), -1)
+        with patch("backend.cv_engine.cube_box", return_value=([113, 24, 376, 331], .95)):
+            _, overlay = detect(VideoFrame.from_ndarray(pixels, format="bgr24"), BASE)
+        self.assertEqual(len(overlay["dots"]), 27)
+        u, f, r = [face["polygon"] for face in overlay["faces"]]
+        self.assertEqual(u[2], f[1])
+        self.assertEqual(u[2], r[0])
+        expected = np.frombuffer(turn(SOLVED, "U"), np.uint8)[VIEWS[(0, 2, 1)]].astype(int)
+        expected[22] = -1
+        self.assertEqual(overlay["dotColors"], expected.tolist())
+        preview = np.zeros_like(pixels)
+        draw_sticker_dots(preview, overlay)
+        for (x, y), color in zip(overlay["dots"], expected):
+            actual = preview[round(y * 360), round(x * 480)]
+            np.testing.assert_equal(actual, MARKER_BGR[color] if color >= 0 else [125]*3)
+
+    def test_turn_requires_88_percent_and_three_consecutive_frames(self):
+        tracker = Tracker(SOLVED)
+        indices = VIEWS[(0, 2, 1)]
+        tracker.observe(np.frombuffer(SOLVED, np.uint8)[indices], 0)
+        changed = np.frombuffer(turn(SOLVED, "U"), np.uint8)[indices].astype(int)
+        changed[[0, 1]] = -1
+        changed[[2, 3, 5]] = 3
+        self.assertIsNone(tracker.observe(changed, 20))
+        noisy = changed.copy()
+        noisy[6] = 3
+        self.assertIsNone(tracker.observe(noisy, 40))
+        self.assertIn("Rejected: 21 matches", tracker.hint)
+        self.assertIsNone(tracker.observe(changed, 60))
+        self.assertIsNone(tracker.observe(changed, 80))
+        self.assertEqual(tracker.observe(changed, 100), {"turns": ("U",), "ms": 60})
+        self.assertIn("22 matches", tracker.hint)
+
+    def test_brief_reverse_and_two_sticker_improvement(self):
+        tracker = Tracker(SOLVED)
+        view = VIEWS[(0, 2, 1)]
+        solved = np.frombuffer(SOLVED, np.uint8)[view].astype(int)
+        changed = np.frombuffer(turn(SOLVED, "U"), np.uint8)[view].astype(int)
+        tracker.observe(solved, 0)
+        for ms in (20, 40, 60):
+            event = tracker.observe(changed, ms)
+        self.assertEqual(event["turns"], ("U",))
+        weak = solved.copy()
+        weak[np.flatnonzero(solved != changed)[2:]] = -1
+        for ms in (80, 100, 120):
+            self.assertIsNone(tracker.observe(weak, ms))
+            self.assertIn("fewer than three", tracker.hint)
+        for ms, labels in [(140, solved), (160, solved), (180, changed),
+                           (200, solved), (220, solved)]:
+            self.assertIsNone(tracker.observe(labels, ms))
+        self.assertEqual(tracker.observe(solved, 240), {"turns": ("U'",), "ms": 200})
+
+    def test_glare_skin_and_purple_patch_medians(self):
+        colors = np.uint8([*BASE, [12, 96, 195], [148, 210, 170]])
+        patches = np.repeat(colors[:, None], 25, axis=1)
+        patches[:, :8] = [0, 0, 255]
+        patches[:, 8:10] = [0, 0, 0]
+        expected = [0, 1, 2, 3, 4, 5, -1, -1]
+        np.testing.assert_equal(classify_cpu(patches, BASE), expected)
+        np.testing.assert_equal(classify_batch([patches], BASE)[0], expected)
+
+    def test_box_geometry_and_local_y_refinement(self):
+        image = np.zeros((300, 400, 3), np.uint8)
+        box = [47, 23, 247, 223]
+        faces = box_faces(image, box)
+        expected = np.float32([[147, 23], [239, 71], [143, 115], [55, 71],
+                               [143, 215], [59, 175], [235, 175]])
+        np.testing.assert_allclose(faces, expected[[[0,1,2,3], [3,2,4,5], [2,1,6,4]]])
+        junction = np.array([146, 118])
+        for endpoint in expected[[1, 4, 3]]:
+            cv2.line(image, tuple(junction), tuple(endpoint.astype(int)), (255,255,255), 1)
+        refined = box_faces(image, box)
+        self.assertLess(np.linalg.norm(refined[0,2] - junction), 3)
+        np.testing.assert_equal(refined[0,2], refined[1,1])
+        np.testing.assert_equal(refined[0,2], refined[2,0])
+        np.testing.assert_equal(refined[2, 1:], faces[2, 1:])
+
+    def test_detector_requests_only_cube_boxes(self):
+        from types import SimpleNamespace
+        import torch
+        image = np.zeros((96, 128, 3), np.uint8)
+        with patch("backend.cv_engine.load_pose_model") as load:
+            prediction = load.return_value.predict
+            boxes = unittest.mock.MagicMock()
+            boxes.__len__.return_value = 1
+            boxes.xyxy = torch.tensor([[13., 9., 83., 79.]])
+            boxes.conf = torch.tensor([.93])
+            prediction.return_value = [SimpleNamespace(boxes=boxes)]
+            box, confidence = cube_box(image)
+            self.assertEqual(box, [13, 9, 83, 79])
+            self.assertAlmostEqual(confidence, .93)
+            self.assertEqual(prediction.call_args.kwargs["classes"], [0])
+
+    def test_red_row_is_one_front_face_and_one_u_turn(self):
+        tracker = Tracker(SOLVED)
+        with patch("backend.cv_engine.cube_box", return_value=([113, 24, 376, 331], .95)):
+            for ms, state in enumerate([SOLVED] + [turn(SOLVED, "U")] * 3):
+                samples, overlay = detect(render(state), BASE)
+                labels = classify_cpu(samples, BASE)
+                self.assertEqual([f["name"] for f in overlay["faces"]], ["U", "F", "R"])
+                if ms:
+                    self.assertEqual(labels[9:18].tolist(), [1]*3 + [2]*6)
+                event = tracker.observe(labels, ms*20)
+                self.assertEqual(event, {"turns": ("U",), "ms": 20} if ms == 3 else None)
+            # Change the visible center colors with a regrip: screen labels stay fixed.
+            _, overlay = detect(render(SOLVED, (2, 3, 1)), BASE)
+            self.assertEqual([f["name"] for f in overlay["faces"]], ["U", "F", "R"])
+
+    def test_missing_side_face_predictions(self):
+        pose = (0, 2, 1)
+        state = apply(["F", "R", "U2"])
+        image = render(state, pose).to_ndarray(format="bgr24")
+        # Dim the lower part of the image and add sticker-colored clutter outside the box.
+        image[165:] = (image[165:] * .73).astype(np.uint8)
+        image[60:220, :95] = (0, 150, 255)
+        frame = VideoFrame.from_ndarray(image, format="bgr24")
+        with patch("backend.cv_engine.cube_box", return_value=([113, 24, 376, 331], .95)):
+            _, overlay = detect(frame, BASE)
+        self.assertTrue(overlay["locked"])
+        self.assertEqual([f["name"] for f in overlay["faces"]], ["U", "F", "R"])
+        self.assertTrue(all(len(f["polygon"]) == 4 for f in overlay["faces"]))
+        self.assertEqual(len(overlay["dots"]), 27)
+        self.assertEqual(overlay["dotColors"], np.frombuffer(state, np.uint8)[VIEWS[pose]].tolist())
+
+    def test_one_face_cannot_commit_a_turn(self):
         initial = apply(["F", "R", "U2", "D", "B'", "L2"])
         tracker = Tracker(initial)
         def observation(state):
@@ -43,8 +171,10 @@ class VisionTests(unittest.TestCase):
         tracker.observe(observation(initial), 0)
         changed = observation(turn(initial, "R'"))
         self.assertIsNone(tracker.observe(changed, 20))
-        self.assertEqual(tracker.observe(changed, 40), {"turns": ("R'",), "ms": 20})
+        self.assertIsNone(tracker.observe(changed, 40))
         self.assertIsNone(tracker.observe(changed, 60))
+        self.assertIn("21 known", tracker.hint)
+        self.assertEqual(tracker.state, initial)
 
     def test_free_motion_regrip_and_occlusion(self):
         state = apply(["U","B","R2","F"])
@@ -63,7 +193,11 @@ class VisionTests(unittest.TestCase):
             np.testing.assert_allclose(points.mean(0),[x,y],atol=22)
             labels = classify_cpu(samples,BASE)
             self.assertIsNone(tracker.observe(labels,index*80))
-            self.assertEqual(tracker.last_match,index*80)
+            if (labels >= 0).sum() >= 21:
+                self.assertEqual(tracker.last_match, index*80)
+            else:
+                self.assertIn("21 known", tracker.hint)
+                self.assertNotEqual(tracker.last_match, index*80)
             tracker.observe(np.full(27,-1),index*80+20)
         empty,overlay = detect(VideoFrame.from_ndarray(np.zeros_like(img),format="bgr24"),BASE)
         self.assertFalse(overlay["dots"])

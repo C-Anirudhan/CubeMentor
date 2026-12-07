@@ -23,7 +23,7 @@ BASE = np.float32([(0, 12, 225), (0, 210, 220), (61, 190, 175),
                    (30, 210, 235), (12, 215, 245), (111, 195, 205)])
 GRID = np.float32([[(col + .5)/3, (row + .5)/3] for row in range(3) for col in range(3)])
 UNIT = np.float32([(0, 0), (1, 0), (1, 1), (0, 1)])
-OFFSETS = np.array([(x, y) for y in range(-3, 4) for x in range(-3, 4)])
+OFFSETS = np.array([(x, y) for y in range(-2, 3) for x in range(-2, 3)])
 CUDA_CV = cv2.cuda.getCudaEnabledDeviceCount() > 0 and hasattr(cv2.cuda, "cvtColor")
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # Normalize a slice plus its center rotation to two opposite outer turns.
@@ -39,139 +39,46 @@ def hardware():
 
 
 
-def sticker_quads(hsv, base):
-    """Segment calibrated colors across the frame, retaining compact convex stickers."""
-    data = torch.as_tensor(hsv, device=DEVICE).float()
-    h, s, v = data.unbind(-1)
-    cost, label = distances(h, s, v, torch.as_tensor(base, device=DEVICE), torch.minimum, torch.abs).min(-1)
-    purple = (h >= 132) & (h <= 166) & (s > 60)
-    skin = (h >= 2) & (h <= 24) & (s > 36) & (s < 140)
-    valid = (cost < 3.4) & (v > 48) & ~purple & ~skin
-    regions = torch.where(valid, label + 1, 0).byte().cpu().numpy()
-    mask = regions.copy()
-    # Recover seams between neighboring stickers of the same color.
-    edges = cv2.Canny(hsv[:, :, 2], 28, 75)
-    mask[edges != 0] = 0
-    quads, uniform = [], []
-    for color in range(1, 7):
-        # A solved face may have very little seam contrast after WebRTC encoding.
-        # Recover its outer plane from the connected same-color region.
-        merged = cv2.morphologyEx((regions==color).astype('uint8'),cv2.MORPH_CLOSE,
-                                  np.ones((5,5),np.uint8))
-        blobs,_ = cv2.findContours(merged,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
-        for blob in blobs:
-            area = cv2.contourArea(blob)
-            if area<160 or area>mask.size*.8:
-                continue
-            hull = cv2.convexHull(blob)
-            q = cv2.approxPolyDP(hull,.033*cv2.arcLength(hull,True),True).reshape(-1,2)
-            if len(q)==4 and area>.86*cv2.contourArea(hull):
-                uniform.append(q if cv2.contourArea(q,oriented=True)>0 else q[::-1])
-        contours, _ = cv2.findContours((mask == color).astype('uint8'), cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if area < 18 or area > mask.size*.14:
-                continue
-            hull = cv2.convexHull(contour)
-            if area < .81*cv2.contourArea(hull):
-                continue
-            q = cv2.approxPolyDP(hull, .047*cv2.arcLength(hull, True), True).reshape(-1, 2)
-            if len(q) == 4 and cv2.contourArea(q) >= .76*area:
-                quads.append(q if cv2.contourArea(q, oriented=True)>0 else q[::-1])
-    return (np.asarray(sorted(quads,key=cv2.contourArea,reverse=True)[:128],dtype=np.float32),
-            sorted(uniform,key=cv2.contourArea,reverse=True)[:12])
+def refine_junction(gray, center, endpoints):
+    """Search locally for three supported seam directions, with a bias to the box prior."""
+    h, w = gray.shape
+    radius = min(8, int(.025 * min(w, h)))
+    if radius < 1:
+        return center
+    edges = cv2.Canny(gray, 45, 120)
+    if not edges.any():
+        return center
+    distance = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
+    offsets = np.arange(-radius, radius + 1)
+    shifts = np.stack(np.meshgrid(offsets, offsets), axis=-1).reshape(-1, 2)
+    shifts = shifts[np.linalg.norm(shifts, axis=1) <= radius]
+    origins = center + shifts
+    # Probe away from the very center so a single glare spot cannot win.
+    fractions = np.linspace(.05, .30, 12)
+    rays = origins[:, None, None, :] + (
+        endpoints[None, :, None, :] - origins[:, None, None, :]
+    ) * fractions[None, None, :, None]
+    x, y = np.rint(rays).astype(int).transpose(3, 0, 1, 2)
+    coverage = (distance[y.clip(0, h-1), x.clip(0, w-1)] <= 1.5).mean(axis=2)
+    score = coverage.min(axis=1) - .10 * np.linalg.norm(shifts, axis=1) / radius
+    best = score.argmax()
+    baseline = score[(shifts == 0).all(axis=1)][0]
+    if coverage[best].min() >= .5 and score[best] > baseline + .08:
+        return origins[best]
+    return center
 
 
-def lattice_faces(quads):
-    """Vote on 3×3 lattices in sticker-local coordinates; refit support with a homography."""
-    if len(quads) < 6:
-        return []
-    q = torch.as_tensor(quads, device=DEVICE)
-    centers = q.mean(1)
-    u = (q[:,1]+q[:,2]-q[:,0]-q[:,3])*.5
-    v = (q[:,2]+q[:,3]-q[:,0]-q[:,1])*.5
-    basis = torch.stack([u,v], dim=-1)
-    # Pairwise displacement clustering in each observed sticker's affine frame.
-    safe = torch.linalg.det(basis).abs()>4
-    basis = torch.where(safe[:,None,None],basis,torch.eye(2,device=DEVICE))
-    relative = torch.linalg.solve(basis,(centers[None]-centers[:,None]).transpose(1,2)).transpose(1,2)
-    offsets = torch.as_tensor(np.array([(x,y) for y in range(-2,3) for x in range(-2,3)]),
-                              dtype=torch.float32,device=DEVICE)
-    distance = torch.cdist(offsets.expand(len(q),-1,-1),relative/1.12)
-    sizes = torch.linalg.det(basis).abs()
-    ratio = sizes[None,:]/sizes[:,None]
-    distance.masked_fill_((ratio.lt(.38)|ratio.gt(2.6))[:,None,:], 100.)
-    error, nearest = distance.min(-1)
-    e, ids = error.cpu().numpy().reshape(-1,5,5), nearest.cpu().numpy().reshape(-1,5,5)
-    windows = np.lib.stride_tricks.sliding_window_view(e,(3,3),axis=(1,2))
-    votes = (windows<.40).sum(axis=(-1,-2))
-    order = np.argsort(-(votes-np.minimum(windows,.40).mean(axis=(-1,-2))).ravel())
-    faces, used = [], []
-    points = quads.mean(1)
-    for index in order:
-        k,y,x = np.unravel_index(index,votes.shape)
-        if votes[k,y,x]<6 or len(faces)>=12:
-            break
-        keep = windows[k,y,x].ravel()<.40
-        matched = ids[k,y:y+3,x:x+3].ravel()[keep]
-        support = set(matched)
-        if len(support)<6 or any(len(support & old)>=4 for old in used):
-            continue
-        transform, inliers = cv2.findHomography(GRID[keep],points[matched],cv2.RANSAC,
-                                                 max(1.6,np.sqrt(cv2.contourArea(quads[k]))*.18))
-        if transform is None or inliers.sum()<6:
-            continue
-        face = cv2.perspectiveTransform(UNIT[None],transform)[0]
-        if not cv2.isContourConvex(face) or cv2.contourArea(face,oriented=True)<=0:
-            continue
-        faces.append(face)
-        used.append(support)
-    return faces
-
-
-def adjacent_pair(faces):
-    """Orient two visible planes around their common edge, in front/right slots."""
-    best, pair = .22, None
-    for i,a in enumerate(faces):
-        for b in faces[i+1:]:
-            for j in range(4):
-                aa = np.roll(a,1-j,axis=0)
-                cc = np.roll(b,-np.linalg.norm(b-aa[1],axis=1).argmin(),axis=0)
-                span = max(1,np.linalg.norm(aa[1]-aa[2]))
-                error = np.linalg.norm(aa[[1,2]]-cc[[0,3]],axis=1).max()/span
-                if error<best:
-                    pair,best = [aa,cc],error
-    return pair
-
-
-def ordered_faces(faces):
-    """Find three quads sharing a physical corner and two endpoints on each seam."""
-    if len(faces)<3:
-        return None
-    all_faces = np.stack(faces)
-    rotated = np.concatenate([np.roll(all_faces,i,axis=1) for i in range(4)])
-    ids = np.tile(np.arange(len(faces)),4)
-    height = all_faces.mean(axis=1)[:,1]
-    best, result = .31, None
-    # Look up both shared edges before testing the third seam. Clutter usually
-    # contributes isolated planes, which have no neighboring edge candidates.
-    for index,top in enumerate(rotated):
-        top_id = ids[index]
-        eligible = (ids!=top_id) & (height[ids]>=height[top_id])
-        def seam_errors(face_edge, candidates):
-            length = max(1,np.linalg.norm(face_edge[1]-face_edge[0]))
-            return np.linalg.norm(candidates-face_edge,axis=2).max(axis=1)/length
-        front_err = seam_errors(top[[3,2]],rotated[:,[0,1]])
-        right_err = seam_errors(top[[2,1]],rotated[:,[0,1]])
-        for f in np.flatnonzero(eligible & (front_err<best)):
-            for r in np.flatnonzero(eligible & (right_err<best) & (ids!=ids[f])):
-                front,right = rotated[f],rotated[r]
-                vertical = np.linalg.norm(front[2]-right[3])/max(1,np.linalg.norm(front[1]-front[2]))
-                error = max(front_err[f],right_err[r],vertical)
-                if error < best:
-                    best,result = error,[top,front,right]
-    return result
+def box_faces(bgr, box):
+    x1, y1, x2, y2 = box
+    size = np.float32([x2 - x1, y2 - y1])
+    vertices = np.float32([
+        [.50, 0], [.96, .24], [.94, .76], [.48, .96],
+        [.06, .76], [.04, .24], [.48, .46],
+    ]) * size
+    gray = cv2.cvtColor(bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    vertices[6] = refine_junction(gray, vertices[6], vertices[[1, 3, 5]])
+    vertices += [x1, y1]
+    return vertices[[[0, 1, 6, 5], [5, 6, 3, 4], [6, 1, 2, 3]]]
 
 
 @torch.inference_mode()
@@ -187,75 +94,70 @@ def detect(frame, base):
         hsv = cv2.cuda.cvtColor(gpu,cv2.COLOR_BGR2HSV).download()
     else:
         hsv = cv2.cvtColor(bgr,cv2.COLOR_BGR2HSV)
-    box,faces,model_conf = learned_faces(bgr)
-    # Refine corner positions against visible stickers within the learned box.
-    # A pose head still supplies face geometry when fingers break sticker contours.
-    if box is not None:
-        x,y,x2,y2 = box
-        region = hsv[y:y2,x:x2]
-    else:
-        x,y = 0,0
-        region = hsv
-    stickers,uniform = sticker_quads(region,base)
-    fitted = lattice_faces(stickers)
-    shift = np.float32([x,y])
-    fitted = [q+shift for q in fitted]
-    sticker_faces = fitted.copy()
-    uniform = [q+shift for q in uniform]
-    for quad in faces:
-        if not any(np.linalg.norm(q.mean(0)-quad.mean(0))<.4*np.sqrt(cv2.contourArea(quad)) for q in fitted):
-            fitted.append(quad)
-    faces=fitted
-    ordered = ordered_faces(faces)
-    if ordered is None and uniform:
-        # Uniform planes require agreement at all three seams. An isolated blob
-        # (for example a red book cover) is insufficient evidence for a cube.
-        ordered = ordered_faces(faces+[q.astype('float32') for q in uniform])
-    partial = [] if ordered else adjacent_pair(faces) or sorted(faces,key=cv2.contourArea,reverse=True)[:1]
-    planes = ordered or partial
-    samples, overlay = sample_faces(hsv, planes, base, box, model_conf)
-    if model_conf is not None and not overlay["locked"] and sticker_faces:
-        refined = (ordered_faces(sticker_faces) or adjacent_pair(sticker_faces)
-                   or [max(sticker_faces, key=cv2.contourArea)])
-        return sample_faces(hsv, refined, base, box, model_conf)
-    return samples, overlay
+    box, confidence = cube_box(bgr)
+    planes = box_faces(bgr, box) if box is not None else []
+    return sample_faces(hsv, planes, base, box, confidence)
+
+
+def sample_grid(hsv, quad):
+    transform = cv2.getPerspectiveTransform(UNIT, quad)
+    centers = cv2.perspectiveTransform(GRID[None], transform)[0]
+    xy = centers[:, None, :] + OFFSETS
+    xs, ys = xy.round().astype(int).transpose(2, 0, 1)
+    height, width = hsv.shape[:2]
+    inside = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+    readings = hsv[ys.clip(0, height-1), xs.clip(0, width-1)] * inside[..., None]
+    return readings, centers / [width, height]
+
+
+def face_support(readings, labels, base):
+    if labels[4] < 0:
+        return 0.
+    center_lab = np.median(as_lab(readings[4]), axis=0)
+    nearest = np.sort(np.linalg.norm((as_lab(base) - center_lab) * [.5, 1, 1], axis=1))
+    margin = max(0., 1 - nearest[0] / max(nearest[1], 1e-6))
+    return float(margin * np.mean(labels >= 0))
 
 
 def sample_faces(hsv, planes, base, box, model_conf):
-    samples = np.zeros((27,49,3),np.uint8)
+    samples = np.zeros((27,len(OFFSETS),3),np.uint8)
     grids = []
-    offset = 1 if len(planes)==2 else 0
-    for i,quad in enumerate(planes,start=offset):
-        H = cv2.getPerspectiveTransform(UNIT,quad)
-        # Warp each patch footprint as well as its center, so it scales and tilts with its face.
-        uv = (GRID[:,None,:]+OFFSETS[None]*.012).astype('float32')
-        xy = cv2.perspectiveTransform(uv,H)
-        xs,ys = xy.round().astype(int).transpose(2,0,1)
-        height,width = hsv.shape[:2]
-        inside = (xs>=0)&(xs<width)&(ys>=0)&(ys<height)
-        samples[i*9:i*9+9] = hsv[ys.clip(0,height-1),xs.clip(0,width-1)]*inside[...,None]
-        grids.append((i,xy[:,24]/[width,height]))
+    height, width = hsv.shape[:2]
+    slots = list(enumerate(planes))
+    for i, quad in slots:
+        samples[i*9:i*9+9], grid = sample_grid(hsv, quad)
+        grids.append((i, grid))
     labels = classify_cpu(samples,base)
-    dots = [point for i,grid in grids for point in grid[labels[i*9:i*9+9]>=0].round(4).tolist()]
+    dots = [point for i,grid in grids for point in grid.round(4).tolist()]
     centers = tuple(labels[[4,13,22]])
     locked = any(all(a==b for a,b in zip(centers,pose) if a>=0) for pose in VIEWS)
     face_info=[]
-    for i,grid in grids:
-        if centers[i]>=0:
-            # Confidence combines visible sticker coverage and separation of the
-            # center color from its nearest alternative in calibrated Lab space.
-            center_lab=np.median(as_lab(samples[i*9+4]),axis=0)
-            nearest=np.sort(np.linalg.norm((as_lab(base)-center_lab)*[.5,1,1],axis=1))
-            margin=max(0.,1-nearest[0]/max(nearest[1],1e-6))
-            face_info.append({"name":"URFDLB"[centers[i]],"at":grid[4].tolist(),
-                              "support":float(margin*np.mean(labels[i*9:i*9+9]>=0))})
+    dot_colors = []
+    for (_, quad), (i, grid) in zip(slots, grids):
+        dot_colors.extend(labels[i*9:i*9+9].tolist())
+        face = {"name": "UFR"[i], "at": grid[4].tolist(), "support": 0.,
+                "polygon": (quad / [width, height]).round(4).tolist()}
+        face_info.append(face)
+        face["support"] = face_support(samples[i*9:i*9+9], labels[i*9:i*9+9], base)
     height,width=hsv.shape[:2]
-    if box is None and planes:
-        points=np.concatenate(planes)
-        box=[*points.min(0),*points.max(0)]
     bounds=(np.array(box)/[width,height,width,height]).clip(0,1).tolist() if box is not None else None
-    return samples, {"dots":dots,"box":bounds,"faces":face_info,"modelConfidence":model_conf,
-                     "locked":bool(face_info and locked)}
+    return samples, {"dots":dots,"dotColors":dot_colors,"box":bounds,"faces":face_info,"modelConfidence":model_conf,
+                     "locked":bool(any(c >= 0 for c in centers) and locked)}
+
+
+# OpenCV uses BGR. Gray marks an unreadable patch while retaining its location.
+MARKER_BGR = [(250, 250, 250), (50, 55, 240), (85, 195, 35), (22, 205, 250),
+              (38, 142, 255), (245, 115, 45)]
+
+
+def draw_sticker_dots(image, overlay):
+    height, width = image.shape[:2]
+    radius = max(3, round(width / 145))
+    for (x, y), color in zip(overlay["dots"], overlay["dotColors"]):
+        center = (round(x * width), round(y * height))
+        fill = MARKER_BGR[color] if 0 <= color < 6 else (125, 125, 125)
+        cv2.circle(image, center, radius + 1, (15, 15, 15), -1, cv2.LINE_AA)
+        cv2.circle(image, center, radius, fill, -1, cv2.LINE_AA)
 
 
 @lru_cache(maxsize=1)
@@ -267,28 +169,25 @@ def load_pose_model(path, modified):
     return model
 
 
-def learned_faces(bgr):
-    directory=Path(__file__).resolve().parents[1]/'.local'/'models'
-    path=directory/'best.pt'
-    if not path.exists(): path=directory/'bootstrap.pt'
-    if not path.exists(): return None,[],None
-    model=load_pose_model(path,path.stat().st_mtime_ns)
-    result=model.predict(bgr,imgsz=320,device=DEVICE,verbose=False,conf=.20,max_det=12)[0]
-    boxes=result.boxes.data.cpu().numpy()
-    cubes=boxes[boxes[:,-1]==0]
-    if not len(cubes): return None,[],None
-    x,y,x2,y2,conf,_=cubes[0]
-    pad=.12*max(x2-x,y2-y)
-    h,w=bgr.shape[:2]
-    bounds=[max(0,int(x-pad)),max(0,int(y-pad)),min(w,int(x2+pad)+1),min(h,int(y2+pad)+1)]
-    faces=[]
-    for row,points in zip(boxes,result.keypoints.xy.cpu().numpy()):
-        if row[-1]!=1 or not (bounds[0]<=points[:,0].mean()<bounds[2] and bounds[1]<=points[:,1].mean()<bounds[3]):
-            continue
-        if (points==0).all(axis=1).any(): continue
-        hull=cv2.convexHull(points).reshape(-1,2)
-        if len(hull)==4 and cv2.contourArea(hull)>80: faces.append(hull)
-    return bounds,faces,float(conf)
+def cube_box(bgr):
+    directory = Path(__file__).resolve().parents[1] / ".local" / "models"
+    path = directory / "best.pt"
+    if not path.exists():
+        path = directory / "bootstrap.pt"
+    if not path.exists():
+        return None, None
+    model = load_pose_model(path, path.stat().st_mtime_ns)
+    result = model.predict(bgr, classes=[0], imgsz=320, device=DEVICE,
+                           verbose=False, conf=.25, max_det=1)[0]
+    if not len(result.boxes):
+        return None, None
+    x1, y1, x2, y2 = result.boxes.xyxy[0].cpu().tolist()
+    height, width = bgr.shape[:2]
+    bounds = [max(0, int(x1)), max(0, int(y1)),
+              min(width, int(np.ceil(x2))), min(height, int(np.ceil(y2)))]
+    if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+        return None, None
+    return bounds, float(result.boxes.conf[0])
 
 
 def patches(frame, accelerated=True, base=BASE):
@@ -303,28 +202,38 @@ def distances(h, s, v, base, minimum, absolute):
     return score
 
 
+def patch_medians(samples):
+    # Median in BGR avoids the discontinuity between HSV reds at 179 and 0.
+    shape = samples.shape
+    pixels = np.ascontiguousarray(samples, dtype=np.uint8).reshape(-1, 1, 3)
+    bgr = cv2.cvtColor(pixels, cv2.COLOR_HSV2BGR).reshape(shape)
+    median = np.median(bgr, axis=-2).astype(np.uint8).reshape(-1, 1, 3)
+    return cv2.cvtColor(median, cv2.COLOR_BGR2HSV).reshape(shape[:-2] + (3,))
+
+
+def classify_patches(samples, base, device):
+    median = patch_medians(samples)
+    h, s, v = torch.as_tensor(median, dtype=torch.float32, device=device).unbind(-1)
+    palette = torch.as_tensor(base, dtype=torch.float32, device=device)
+    hsv_cost = distances(h, s, v, palette, torch.minimum, torch.abs)
+    lab = torch.as_tensor(as_lab(median), device=device)
+    delta = (lab[..., None, :] - torch.as_tensor(as_lab(base), device=device)) * lab.new_tensor([.5, 1, 1])
+    lab_cost = delta.square().sum(-1)
+    score = lab_cost / 34**2 + hsv_cost / 6
+    cost, label = score.min(-1)
+    skin = (h >= 2) & (h <= 24) & (s > 36) & (s < 140)
+    purple = (h >= 132) & (h <= 166) & (s > 60)
+    unknown = skin | purple | (v <= 44) | (cost > 1.8) | (lab_cost.gather(-1, label[..., None])[..., 0] >= 34**2)
+    return label.masked_fill(unknown, -1).cpu().numpy()
+
+
 def classify_cpu(samples, base):
-    h, s, v = np.moveaxis(samples.astype("float32"), -1, 0)
-    lab=as_lab(samples)
-    score=np.square((lab[...,None,:]-as_lab(base))*[.5,1,1]).sum(-1)
-    good = (v > 44) & ~((h >= 132) & (h <= 166) & (s > 60)) & (score.min(-1) < 34**2)
-    labels = np.where(good, score.argmin(-1), 6)
-    votes = (labels[..., None] == np.arange(6)).sum(-2)
-    return np.where(votes.max(-1) >= samples.shape[-2]*.72, votes.argmax(-1), -1)
+    return classify_patches(samples, base, "cpu")
 
 
 @torch.inference_mode()
 def classify_batch(samples, base):
-    data = torch.as_tensor(np.stack(samples), device=DEVICE, dtype=torch.float32)
-    h, s, v = data.unbind(-1)
-    lab=torch.as_tensor(as_lab(np.stack(samples)),device=DEVICE)
-    palette=torch.as_tensor(as_lab(base),device=DEVICE)
-    score=((lab[...,None,:]-palette)*lab.new_tensor([.5,1,1])).square().sum(-1)
-    cost, labels = score.min(-1)
-    good = (v > 44) & ~((h >= 132) & (h <= 166) & (s > 60)) & (cost < 34**2)
-    votes = ((labels[..., None] == torch.arange(6, device=DEVICE)) & good[..., None]).sum(-2)
-    count, color = votes.max(-1)
-    return color.masked_fill(count < data.shape[-2]*.72, -1).cpu().numpy()
+    return classify_patches(np.stack(samples), base, DEVICE)
 
 
 def as_lab(hsv):
@@ -372,11 +281,20 @@ class Tracker:
         poses = [indices for pose,indices in VIEWS.items()
                  if all(color < 0 or color == face for color,face in zip(centers,pose))]
         visible = labels >= 0
+        visible[[4, 13, 22]] = False
+        classified = int((labels >= 0).sum())
+        prefix = f"{classified}/27 stickers \u00b7 "
         self.terminal_hits = self.terminal_hits if self.state == SOLVED else 0
-        if not poses or not (centers>=0).any() or visible.sum()<5:
+        if not poses or not (centers >= 0).any() or classified < 21:
             self.pending, self.count = None, 0
             self.terminal_hits = 0
-            self.hint = "Searching for a visible face center."
+            if not poses:
+                reason = "Face centers disagree on orientation"
+            elif not (centers >= 0).any():
+                reason = "No readable face center"
+            else:
+                reason = "Need at least 21 known stickers"
+            self.hint = prefix + reason
             return None
         if self.candidates is None:
             states = [self.state] + [apply(alg, self.state) for alg in TRANSITIONS]
@@ -385,34 +303,53 @@ class Tracker:
         # Compare row/column changes in every compatible orientation. Tied
         # moves stay pending until additional stickers distinguish them.
         obs = self.candidates[:,np.asarray(poses)[:,visible]]
-        errors = (obs != labels[visible]).sum(-1).min(1)
+        mismatches = obs != labels[visible]
+        pose_errors = mismatches.sum(-1)
+        errors = pose_errors.min(1)
         win = int(errors.argmin())
-        # A turn needs at least two discriminating stickers relative to every alternative.
-        if errors[win] > 1 or (win and np.partition(errors, 1)[1] - errors[win] < 2):
+        matched = classified - int(errors[win])
+        if 100 * matched < 88 * classified:
+            best_pose = int(pose_errors[win].argmin())
+            per_face = np.zeros(27, dtype=bool)
+            per_face[visible] = mismatches[win, best_pose]
+            counts = per_face.reshape(3, 9).sum(axis=1)
+            detail = ", ".join(f"{face} {n}" for face, n in zip("UFR", counts) if n)
+            self.hint = prefix + f"Rejected: {matched} matches" + (f"; mismatches {detail}" if detail else "")
+        elif win and errors[0] - errors[win] < 3:
+            self.hint = prefix + "Turn improves fewer than three stickers"
+        elif win and np.partition(errors, 1)[1] == errors[win]:
+            self.hint = prefix + "Ambiguous turn"
+        else:
+            self.hint = ""
+        if self.hint:
             self.pending, self.count = None, 0
             self.terminal_hits = 0
-            self.hint = "Waiting for a clear turn."
             return None
         if not win:
             self.started = True
             self.last_match = ms
             self.pending, self.count = None, 0
             self.terminal_hits = self.terminal_hits + 1 if self.state == SOLVED and errors[0] == 0 else 0
-            self.hint = "Tracking cube"
+            self.hint = prefix + ("Matched SOLVED" if self.state == SOLVED else "Matched current state")
             return None
         if not self.started:
-            self.hint = "Show the starting cube state."
+            self.hint = prefix + "Show the starting cube state."
             return None
         move = TRANSITIONS[win - 1]
         if self.pending != move:
             self.pending, self.count, self.first_ms = move, 1, ms
-            self.full_observation = bool(errors[win] == 0)
+            self.full_observation = True
+        else:
+            self.count += 1
+        self.full_observation &= bool(errors[win] == 0)
+        if self.count < 3:
+            self.hint = prefix + f"Confirming {' '.join(move)} ({self.count}/3), {matched} matches"
             return None
         self.state = apply(move, self.state)
-        self.pending, self.candidates = None, None
+        self.pending, self.candidates, self.count = None, None, 0
         self.terminal_hits = 2 if self.state == SOLVED and self.full_observation and errors[win] == 0 else 0
         self.last_match = ms
-        self.hint = "Tracking cube"
+        self.hint = prefix + f"Detected {' '.join(move)} (3/3), {matched} matches"
         return {"turns": move, "ms": self.first_ms}
 
 

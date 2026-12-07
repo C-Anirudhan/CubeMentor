@@ -12,6 +12,7 @@ from typing import Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
+from av import VideoFrame
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from aiortc.mediastreams import MediaStreamError
 from fastapi import FastAPI, HTTPException, Request
@@ -22,7 +23,7 @@ import qrcode
 import uvicorn
 
 from .cube import PERMS
-from .cv_engine import hardware
+from .cv_engine import draw_sticker_dots, hardware
 from .local_tls import LOCAL, certificates, lan_ip
 from .session import Session
 
@@ -111,8 +112,16 @@ class Preview(VideoStreamTrack):
         if frame is None:
             raise MediaStreamError
         # The encoder owns its own AVFrame (it may change frame flags).
-        return frame.reformat(format="yuv420p", width=max(2, frame.width//4*2),
-                              height=max(2, frame.height//4*2))
+        size = {"width": max(2, frame.width//4*2), "height": max(2, frame.height//4*2)}
+        session = self.studio.session
+        overlay = session.overlay if session.phase == "ready" else None
+        if overlay and overlay["dots"] and time.perf_counter() - overlay["stamp"] < .5:
+            pixels = frame.reformat(format="bgr24", **size).to_ndarray()
+            draw_sticker_dots(pixels, overlay)
+            preview = VideoFrame.from_ndarray(pixels, format="bgr24")
+            preview.pts, preview.time_base = frame.pts, frame.time_base
+            return preview
+        return frame.reformat(format="yuv420p", **size)
 
 
 @asynccontextmanager

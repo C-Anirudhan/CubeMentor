@@ -98,7 +98,7 @@
         <canvas id="stickers" aria-label="Detected cube stickers"></canvas>
       </div>
       <p>
-        Turn the cube anywhere in view. Green dots mark detected stickers on adjacent faces. Keep this
+        Turn the cube anywhere in view. Dots show the sampled sticker colors. Gray marks an unreadable sample. Keep this
         page open during the solve.
       </p>
       <p><small role="status" id="status">Ready to pair</small></p>
@@ -357,7 +357,7 @@
           feedback.onmessage = ({ data }) => {
             if (pc !== peer) return
             clearDots()
-            const { dots, locked, box, faces, lastMove } = JSON.parse(data)
+            const { dots, dotColors, box, faces, lastMove } = JSON.parse(data)
             overlay.width = video.videoWidth || 1280
             overlay.height = video.videoHeight || 720
             const w=overlay.width,h=overlay.height
@@ -368,16 +368,18 @@
             function label(text,x,y){ctx.strokeText(text,x,y);ctx.fillText(text,x,y)}
             for(const f of faces??[]) label(f.name+' '+Math.round(f.support*100)+'%',f.at[0]*w,f.at[1]*h-6)
             if(lastMove) label('Last '+lastMove,10,Math.max(25,w/32))
-            ctx.fillStyle = locked ? '#bafa77' : '#ffd273'
-            for (const [x, y] of dots) {
+            const colors = ['#fafafa', '#f03732', '#23c355', '#facd16', '#ff8e26', '#2d73f5']
+            for (const [i, [x, y]] of dots.entries()) {
+              ctx.fillStyle = colors[dotColors?.[i]] ?? '#7d7d7d'
               ctx.beginPath()
               ctx.arc(
                 x * overlay.width,
                 y * overlay.height,
-                Math.max(2, overlay.width / 215),
+                Math.max(2, overlay.width / 145),
                 0,
                 2 * Math.PI,
               )
+              ctx.stroke()
               ctx.fill()
             }
             expiry = setTimeout(clearDots, 350)

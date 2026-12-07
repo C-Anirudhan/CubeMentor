@@ -12,6 +12,15 @@ import {
 } from 'lucide-react'
 import { api, type Studio } from '../types'
 
+interface TrackingOverlay {
+  dots: number[][]
+  status?: string
+  locked: boolean
+  box?: number[]
+  faces?: { name: string; at: number[]; support: number; polygon?: number[][] }[]
+  lastMove?: string
+}
+
 async function waitIce(peer: RTCPeerConnection) {
   if (peer.iceGatheringState === 'complete') return
   await new Promise<void>((resolve, reject) => {
@@ -46,7 +55,7 @@ export default function CameraHUD({
     [aspect, setAspect] = useState(4 / 3)
   const video = useRef<HTMLVideoElement>(null),
     connected = !!studio?.connected && online
-  const [tracking, setTracking] = useState<{ dots: number[][]; locked: boolean; box?: number[]; faces?: {name:string;at:number[];support:number}[];lastMove?:string }>({
+  const [tracking, setTracking] = useState<TrackingOverlay>({
     dots: [],
     locked: false,
   })
@@ -108,6 +117,18 @@ export default function CameraHUD({
     }
   }, [show, connected])
   const remaining = studio?.calibrationRemaining ?? 0
+  const [startingScan, setStartingScan] = useState(false)
+  async function calibrate() {
+    setStartingScan(true)
+    setError('')
+    try {
+      await api('calibrate', {})
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Calibration failed.')
+    } finally {
+      setStartingScan(false)
+    }
+  }
   return (
     <aside className="right-column">
       <section className="card camera-card">
@@ -139,19 +160,13 @@ export default function CameraHUD({
                   {tracking.box && <rect x={tracking.box[0]*1000} y={tracking.box[1]*1000}
                     width={(tracking.box[2]-tracking.box[0])*1000} height={(tracking.box[3]-tracking.box[1])*1000}
                     fill="none" stroke="#86efac" strokeWidth="4"/>}
+                  {tracking.faces?.map((face, i) => face.polygon && (
+                    <polygon key={i} points={face.polygon.map(([x, y]) => [1000*x, 1000*y].join(',')).join(' ')}
+                      fill="none" stroke="#86efac" strokeWidth="2" />
+                  ))}
                   {tracking.faces?.map((f,i)=><text key={i} x={1000*f.at[0]} y={1000*f.at[1]-12}
                     fontSize="38" fill="white" stroke="#111" strokeWidth="4" paintOrder="stroke">{f.name} {Math.round(100*f.support)}%</text>)}
                   {tracking.lastMove && <text x="18" y="54" fontSize="44" fill="white" stroke="#111" strokeWidth="5" paintOrder="stroke">Last {tracking.lastMove}</text>}
-                  {tracking.dots.map(([x, y], i) => (
-                    <ellipse
-                      key={i}
-                      cx={1000 * x}
-                      cy={1000 * y}
-                      rx={5}
-                      ry={5 * aspect}
-                      fill={tracking.locked ? '#bafa77' : '#ffd273'}
-                    />
-                  ))}
                 </svg>
               </div>
             ) : (
@@ -161,23 +176,39 @@ export default function CameraHUD({
                 <small>{studio?.fps} FPS · Local Wi-Fi</small>
               </div>
             )}
-            <button
-              className="outline wide"
-              onClick={() => {
-                setError('')
-                setShow(!show)
-              }}
-            >
-              {show ? <EyeOff /> : <Eye />}
-              {show ? 'Hide live video' : 'Show live video'}
-            </button>
+            <div className="mx-3 my-3 flex flex-wrap gap-2">
+              <button
+                className="outline"
+                onClick={() => {
+                  setError('')
+                  setShow(!show)
+                }}
+              >
+                {show ? <EyeOff /> : <Eye />}
+                {show ? 'Hide live video' : 'Show live video'}
+              </button>
+              <button className="outline" disabled={!ready || startingScan || remaining > 0} onClick={calibrate}>
+                <Focus /> Calibrate Colors (5s)
+              </button>
+            </div>
+            {(startingScan || remaining > 0) && (
+              <div role="status" className="mx-3 mb-3 rounded bg-zinc-800 p-2 text-sm">
+                Calibrating &middot; {startingScan ? 5 : Math.ceil(remaining)}s &middot; Rotate to show all six colors.
+              </div>
+            )}
+            {studio?.calibrationNote && remaining === 0 && (
+              <p role="status" className="secondary">{studio.calibrationNote}</p>
+            )}
             <p className="secondary">
               {studio?.phase === 'solving'
                 ? 'Recording solve in RAM'
                 : studio?.phase === 'ready'
-                  ? studio.hint
+                  ? 'Tracking cube'
                   : 'Camera connected'}
             </p>
+            {studio?.phase === 'ready' && (
+              <p className="secondary">{tracking.status || studio.hint}</p>
+            )}
           </>
         ) : (
           <>
@@ -236,7 +267,7 @@ export default function CameraHUD({
         </p>
         <button
           className="outline wide"
-          disabled={!connected || !ready}
+          disabled={!connected || !ready || startingScan || remaining > 0}
           onClick={() => {
             setModal(true)
             setError('')
@@ -277,8 +308,8 @@ export default function CameraHUD({
             ) : (
               <button
                 className="accent wide"
-                disabled={!connected || !ready}
-                onClick={() => api('calibrate', {}).catch((e) => setError(e.message))}
+                disabled={!connected || !ready || startingScan || remaining > 0}
+                onClick={calibrate}
               >
                 <ScanLine />
                 Start 5-second scan

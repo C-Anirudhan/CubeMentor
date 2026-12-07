@@ -128,11 +128,14 @@ class Session:
             samples, overlay = await asyncio.to_thread(detect, frame, self.palette)
             if self.phase != "ready" or revision != self.revision:
                 return
+            overlay["stamp"] = stamp
             self.overlay = overlay
             if calibration:
+                overlay["status"] = "Calibrating cube colors"
                 calibration.observe(samples)
                 return
             move = self.tracker.observe(classify_cpu(samples, self.palette), round(stamp*1000))
+            overlay["status"] = self.tracker.hint
             overlay["lastMove"] = " ".join(move["turns"]) if move else (self.observed[-1] if self.observed else "")
             if not move:
                 return
