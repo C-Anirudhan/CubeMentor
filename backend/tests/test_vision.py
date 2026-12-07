@@ -7,20 +7,20 @@ from av import VideoFrame
 import numpy as np
 
 from backend.cube import SOLVED, VIEWS, PERMS, apply, inverse, shortest_recovery, turn
-from backend.cv_engine import (BASE, OUTLINE, QUADS, UNIT, Calibration, classify_batch,
-                               classify_cpu, cv2, patches, reconstruct)
+from backend.cv_engine import (BASE, UNIT, Calibration, Tracker, classify_batch,
+                               classify_cpu, cv2, detect, patches, reconstruct)
 from backend.session import Session
 
 
 def render(state, pose=(0, 2, 1)):
     h, w = 360, 480
-    points = OUTLINE*h + np.float32([w/2, h/2])
-    # Fixed physical face geometry differs slightly from the nominal guide.
+    outline = np.float32([(0,-.42),(.36,-.24),(.36,.21),(0,.42),(-.36,.21),(-.36,-.24)])
+    points = outline*h + np.float32([w/2, h/2])
     points = np.vstack((points, [w/2, h*.46])).astype("float32") + [4, -3]
     canvas = np.zeros((h, w, 3), np.uint8)
     colors = cv2.cvtColor(BASE.astype("uint8")[None], cv2.COLOR_HSV2BGR)[0]
     labels = np.frombuffer(state, np.uint8)[VIEWS[pose]]
-    for face, quad in enumerate(QUADS):
+    for face, quad in enumerate(((0,1,6,5),(5,6,3,4),(6,1,2,3))):
         transform = cv2.getPerspectiveTransform(UNIT, points[list(quad)].astype("float32"))
         for cell in range(9):
             r, c = divmod(cell, 3)
@@ -32,6 +32,42 @@ def render(state, pose=(0, 2, 1)):
 
 
 class VisionTests(unittest.TestCase):
+    def test_one_face_two_hidden_stickers_and_two_frame_debounce(self):
+        initial = apply(["F", "R", "U2", "D", "B'", "L2"])
+        tracker = Tracker(initial)
+        def observation(state):
+            labels = np.full(27, -1)
+            labels[:9] = np.frombuffer(state, np.uint8)[:9]
+            labels[[0, 8]] = -1
+            return labels
+        tracker.observe(observation(initial), 0)
+        changed = observation(turn(initial, "R'"))
+        self.assertIsNone(tracker.observe(changed, 20))
+        self.assertEqual(tracker.observe(changed, 40), {"turns": ("R'",), "ms": 20})
+        self.assertIsNone(tracker.observe(changed, 60))
+
+    def test_free_motion_regrip_and_occlusion(self):
+        state = apply(["U","B","R2","F"])
+        tracker = Tracker(state)
+        for index,(angle,scale,x,y) in enumerate([(0,.47,98,90),(79,.59,490,184),(-124,.65,165,287)]):
+            pose = list(VIEWS)[index*5]
+            bgr = render(state,pose).to_ndarray(format="bgr24")
+            transform = cv2.getRotationMatrix2D((240,180),angle,scale)
+            transform[:,2] += [x-240,y-180]
+            img = cv2.warpAffine(bgr,transform,(620,420))
+            cv2.rectangle(img,(370,300),(570,397),(160,175,211),-1)
+            cv2.circle(img,(320,76),39,(155,32,167),-1)
+            samples, data = detect(VideoFrame.from_ndarray(img,format="bgr24"),BASE)
+            self.assertTrue(data["locked"],(angle,len(data["dots"])))
+            points = np.array(data["dots"])*[620,420]
+            np.testing.assert_allclose(points.mean(0),[x,y],atol=22)
+            labels = classify_cpu(samples,BASE)
+            self.assertIsNone(tracker.observe(labels,index*80))
+            self.assertEqual(tracker.last_match,index*80)
+            tracker.observe(np.full(27,-1),index*80+20)
+        empty,overlay = detect(VideoFrame.from_ndarray(np.zeros_like(img),format="bgr24"),BASE)
+        self.assertFalse(overlay["dots"])
+        self.assertFalse(overlay["locked"])
     def test_permutations_and_shortest_path(self):
         state = apply(["F", "U", "R2"])
         for move in PERMS:
@@ -39,6 +75,24 @@ class VisionTests(unittest.TestCase):
         wrong = apply(["U", "U", "L", "L'"], state)
         self.assertEqual(shortest_recovery(wrong, state, ["L", "L'", "U'", "U'"]), ["U2"])
         self.assertEqual(len(VIEWS), 24)
+
+    def test_perspective_turn_with_hand_covering_the_cube(self):
+        start = apply(["U","F","L2"])
+        dst = np.float32([(124,6),(540,110),(466,402),(25,293)])
+        H = cv2.getPerspectiveTransform(np.float32([(0,0),(479,0),(479,359),(0,359)]),dst)
+        tracker = Tracker(start)
+        turns = []
+        for i in range(7):
+            state = start if i<3 else turn(start,"B'")
+            source = render(state, (0,2,1) if i<3 else (2,3,1)).to_ndarray(format="bgr24")
+            img = cv2.warpPerspective(source,H,(580,430))
+            if i==2:
+                cv2.ellipse(img,(280,196),(171,112),28,0,360,(115,154,210),-1)
+            samples,_ = detect(VideoFrame.from_ndarray(img,format="bgr24"),BASE)
+            event = tracker.observe(classify_cpu(samples,BASE),30*i)
+            if event:
+                turns.extend(event["turns"])
+        self.assertEqual(turns,["B'"])
 
     def test_projected_rgbs_and_purple(self):
         state = apply(["B2", "F'", "R2", "U", "L", "D"])

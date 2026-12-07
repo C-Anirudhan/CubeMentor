@@ -5,7 +5,11 @@ av==16.0.1
 numpy==2.2.6
 qrcode[pil]==8.2
 cryptography>=46.0.3,<48
-# Install torch from the CUDA index first (see README).
+# Install the matching CUDA wheels first:
+# python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu130
 torch==2.9.1
+torchvision==0.24.1
+ultralytics==8.3.239
+opencv-python==4.12.0.88
 opencv-contrib-python-rolling @ https://github.com/cudawarped/opencv-python-cuda-wheels/releases/download/4.13.0.20250811/opencv_contrib_python_rolling-4.13.0.20250812-cp37-abi3-win_amd64.whl#sha256=bba0c607086b5065e3ee9eda75373f547c93d2e8bf4d6f902aec499184768d86 ; sys_platform == "win32"
 opencv-python-headless==4.12.0.88 ; sys_platform != "win32"

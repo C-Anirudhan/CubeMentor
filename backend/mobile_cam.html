@@ -44,7 +44,7 @@
         border: 1px solid #303033;
         border-radius: 18px;
         overflow: hidden;
-        aspect-ratio: 4/3;
+        aspect-ratio: 16/9;
         container-type: size;
       }
       video {
@@ -52,12 +52,12 @@
         height: 100%;
         object-fit: contain;
       }
-      .guide {
+      #stickers {
         position: absolute;
         inset: 0;
         margin: auto;
-        width: min(100cqw, 100cqh);
-        height: min(100cqw, 100cqh);
+        width: 100%;
+        height: 100%;
         pointer-events: none;
       }
       button {
@@ -75,6 +75,16 @@
       small {
         color: #c1fc75;
       }
+      #status {
+        padding: 6px 10px;
+        background: #18181b;
+        border-radius: 1em;
+      }
+      #lock {
+        margin-top: 10px;
+        background: #27272a;
+        color: #fafafa;
+      }
     </style>
   </head>
   <body>
@@ -84,23 +94,219 @@
         <h1>CubeMentor Camera</h1>
       </header>
       <div id="frame">
-        <video playsinline autoplay muted></video
-        ><img class="guide" src="/guide.svg" alt="Three-face alignment guide" />
+        <video playsinline autoplay muted></video>
+        <canvas id="stickers" aria-label="Detected cube stickers"></canvas>
       </div>
       <p>
-        Place the phone on a stand. Fit the top, front and right faces inside the guide. Keep this page
-        open during the solve.
+        Turn the cube anywhere in view. Green dots mark detected stickers on adjacent faces. Keep this
+        page open during the solve.
       </p>
       <p><small role="status" id="status">Ready to pair</small></p>
       <button id="connect">Connect rear camera</button>
+      <button id="lock" hidden aria-pressed="false">Lock Exposure / Anti-Blur</button>
+      <small id="control-note" role="status"></small>
     </main>
     <script>
       const token = location.hash.slice(1),
-        button = document.querySelector('button'),
+        button = document.getElementById('connect'),
         video = document.querySelector('video')
       const status = document.getElementById('status')
       let pc, stream
+      const lock = document.getElementById('lock')
+      const controlNote = document.getElementById('control-note')
+      const bitrate = 4_000_000
+      let diagnostics, restoreControls
+
+      async function openRearCamera() {
+        const video = {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280, min: 960 },
+          height: { ideal: 720, min: 540 },
+          frameRate: { ideal: 60, min: 30 },
+        }
+        try {
+          return await navigator.mediaDevices.getUserMedia({ audio: false, video })
+        } catch (error) {
+          if (
+            !['OverconstrainedError', 'ConstraintNotSatisfiedError', 'NotReadableError'].includes(
+              error.name,
+            )
+          )
+            throw error
+          return navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { ...video, frameRate: { ideal: 30, max: 30 } },
+          })
+        }
+      }
+
+      async function tuneSender(sender) {
+        // Some engines accept the encoding cap but reject degradationPreference.
+        for (const preferFps of [true, false]) {
+          try {
+            const parameters = sender.getParameters()
+            for (const encoding of parameters.encodings) encoding.maxBitrate = bitrate
+            if (preferFps) parameters.degradationPreference = 'maintain-framerate'
+            await sender.setParameters(parameters)
+            return
+          } catch (error) {
+            if (!preferFps) console.warn('Using the initial WebRTC encoding settings.', error)
+          }
+        }
+      }
+
+      function startDiagnostics(peer, track, sender) {
+        clearInterval(diagnostics)
+        let previous,
+          reading = false
+        async function refresh() {
+          if (pc !== peer || reading) return
+          reading = true
+          try {
+            const s = track.getSettings()
+            const capture =
+              'Streaming · ' +
+              (s.width ?? video.videoWidth) +
+              ' × ' +
+              (s.height ?? video.videoHeight) +
+              ' · ' +
+              (s.frameRate?.toFixed(0) ?? '—') +
+              ' fps camera'
+            let sent = ''
+            const stats = await sender.getStats?.().catch(() => null)
+            stats?.forEach((report) => {
+              if (report.type !== 'outbound-rtp' || !Number.isFinite(report.framesSent)) return
+              if (previous?.id === report.id && report.timestamp > previous.timestamp) {
+                const fps =
+                  (1000 * (report.framesSent - previous.framesSent)) /
+                  (report.timestamp - previous.timestamp)
+                sent = ' · ' + Math.round(fps) + ' fps sent'
+              }
+              previous = report
+            })
+            if (pc === peer) status.textContent = capture + sent
+          } finally {
+            reading = false
+          }
+        }
+        void refresh()
+        diagnostics = setInterval(refresh, 1000)
+      }
+
+      function setupControls(track) {
+        let caps = {}
+        try {
+          caps = track.getCapabilities?.() ?? {}
+        } catch {
+          /* Browser exposes no camera controls. */
+        }
+        const exposure = caps.exposureMode?.includes('manual')
+        const balance = caps.whiteBalanceMode?.includes('manual')
+        if (!track.applyConstraints || (!exposure && !balance)) {
+          controlNote.textContent = 'Manual camera controls unavailable on this device.'
+          return
+        }
+        lock.hidden = false
+        lock.disabled = false
+        lock.textContent = exposure ? 'Lock Exposure / Anti-Blur' : 'Lock white balance'
+        const capture = track.getConstraints()
+        async function applyControls(values) {
+          const advanced = [...(capture.advanced ?? []), values]
+          try {
+            await track.applyConstraints({ ...capture, advanced })
+          } catch (error) {
+            // Chromium camera drivers can require a separate image-control request.
+            if (!['NotSupportedError', 'OverconstrainedError', 'TypeError'].includes(error.name))
+              throw error
+            await track.applyConstraints({ advanced: [values] })
+          }
+        }
+        lock.onclick = async () => {
+          const settings = track.getSettings()
+          const enabling = !restoreControls
+          const requested = {},
+            original = {}
+          if (enabling) {
+            for (const [key, supported] of [
+              ['exposureMode', exposure],
+              ['whiteBalanceMode', balance],
+            ]) {
+              if (!supported) continue
+              const prior =
+                settings[key] ?? (caps[key].includes('continuous') ? 'continuous' : undefined)
+              if (!prior) continue
+              requested[key] = 'manual'
+              original[key] = prior
+            }
+            if (requested.exposureMode && caps.exposureTime) {
+              // Image Capture expresses shutter duration in 100-microsecond units.
+              // Target 1/120 s, retaining an existing faster shutter.
+              const { min, max, step } = caps.exposureTime
+              let target = Math.min(10000 / 120, settings.exposureTime ?? Infinity, max)
+              if (step > 0) target = min + Math.floor((target - min) / step) * step
+              requested.exposureTime = Math.max(min, target)
+              if (original.exposureMode === 'manual' && Number.isFinite(settings.exposureTime))
+                original.exposureTime = settings.exposureTime
+            }
+            if (requested.whiteBalanceMode && Number.isFinite(settings.colorTemperature))
+              requested.colorTemperature = settings.colorTemperature
+          }
+          lock.disabled = true
+          try {
+            const controls = enabling ? requested : restoreControls
+            if (!Object.keys(controls).length) throw Error('Camera control settings unavailable.')
+            await applyControls(controls)
+            if (stream?.getVideoTracks()[0] !== track) return
+            const actual = track.getSettings()
+            if (enabling) restoreControls = original
+            if (
+              ['exposureMode', 'whiteBalanceMode'].some(
+                (key) => controls[key] && actual[key] !== controls[key],
+              )
+            ) {
+              if (enabling) {
+                await applyControls(original)
+                if (stream?.getVideoTracks()[0] !== track) return
+                restoreControls = null
+              }
+              throw Error('The camera could not confirm the requested mode.')
+            }
+            if (!enabling) restoreControls = null
+            controlNote.textContent = enabling
+              ? requested.exposureMode
+                ? 'Manual exposure active.'
+                : 'White balance locked.'
+              : 'Previous camera settings restored.'
+          } catch (error) {
+            if (stream?.getVideoTracks()[0] === track) controlNote.textContent = error.message
+          } finally {
+            if (stream?.getVideoTracks()[0] === track) {
+              lock.disabled = false
+              lock.setAttribute('aria-pressed', String(!!restoreControls))
+              lock.textContent = restoreControls
+                ? 'Restore camera settings'
+                : exposure
+                  ? 'Lock Exposure / Anti-Blur'
+                  : 'Lock white balance'
+            }
+          }
+        }
+      }
+      const overlay = document.getElementById('stickers'),
+        ctx = overlay.getContext('2d')
+      let expiry
+      function clearDots() {
+        clearTimeout(expiry)
+        ctx.clearRect(0, 0, overlay.width, overlay.height)
+      }
       function closeCamera(message) {
+        clearDots()
+        clearInterval(diagnostics)
+        restoreControls = null
+        lock.hidden = true
+        lock.onclick = null
+        lock.setAttribute('aria-pressed', 'false')
+        controlNote.textContent = ''
         if (pc) {
           pc.onconnectionstatechange = null
           pc.close()
@@ -143,37 +349,51 @@
           if (!token) throw Error('Scan the QR code displayed on the laptop.')
           if (!navigator.mediaDevices)
             throw Error('Install and trust the laptop camera certificate, then reopen the QR link.')
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: {
-              facingMode: { ideal: 'environment' },
-              width: { ideal: 640 },
-              height: { ideal: 480 },
-              frameRate: { ideal: 60, max: 60 },
-            },
-          })
+          stream = await openRearCamera()
           video.srcObject = stream
           pc = new RTCPeerConnection({ iceServers: [] })
           const peer = pc
+          const feedback = peer.createDataChannel('stickers', { ordered: true, maxRetransmits: 0 })
+          feedback.onmessage = ({ data }) => {
+            if (pc !== peer) return
+            clearDots()
+            const { dots, locked, box, faces, lastMove } = JSON.parse(data)
+            overlay.width = video.videoWidth || 1280
+            overlay.height = video.videoHeight || 720
+            const w=overlay.width,h=overlay.height
+            ctx.strokeStyle='#86efac';ctx.lineWidth=3
+            if(box) ctx.strokeRect(box[0]*w,box[1]*h,(box[2]-box[0])*w,(box[3]-box[1])*h)
+            ctx.font='bold '+Math.max(16,w/42)+'px system-ui'
+            ctx.fillStyle='white';ctx.strokeStyle='#111'
+            function label(text,x,y){ctx.strokeText(text,x,y);ctx.fillText(text,x,y)}
+            for(const f of faces??[]) label(f.name+' '+Math.round(f.support*100)+'%',f.at[0]*w,f.at[1]*h-6)
+            if(lastMove) label('Last '+lastMove,10,Math.max(25,w/32))
+            ctx.fillStyle = locked ? '#bafa77' : '#ffd273'
+            for (const [x, y] of dots) {
+              ctx.beginPath()
+              ctx.arc(
+                x * overlay.width,
+                y * overlay.height,
+                Math.max(2, overlay.width / 215),
+                0,
+                2 * Math.PI,
+              )
+              ctx.fill()
+            }
+            expiry = setTimeout(clearDots, 350)
+          }
           const track = stream.getVideoTracks()[0]
           track.contentHint = 'motion'
-          peer.addTransceiver(track, {
+          setupControls(track)
+          const { sender } = peer.addTransceiver(track, {
             direction: 'sendonly',
             streams: [stream],
-            sendEncodings: [{ maxFramerate: 60, maxBitrate: 6000000 }],
+            sendEncodings: [{ maxFramerate: 60, maxBitrate: bitrate }],
           })
           peer.onconnectionstatechange = () => {
             if (pc !== peer) return
             if (peer.connectionState === 'connected') {
-              const s = stream.getVideoTracks()[0].getSettings()
-              status.textContent =
-                'Streaming · ' +
-                s.width +
-                ' × ' +
-                s.height +
-                ' · ' +
-                (s.frameRate?.toFixed(0) || '—') +
-                ' fps camera'
+              startDiagnostics(peer, track, sender)
               button.disabled = false
               button.textContent = 'Disconnect camera'
             }
@@ -191,6 +411,7 @@
           const answer = await r.json()
           if (!r.ok) throw Error(answer.detail || 'Could not pair the camera.')
           await peer.setRemoteDescription(answer)
+          await tuneSender(sender)
           setTimeout(() => {
             if (pc === peer && peer.connectionState !== 'connected')
               closeCamera('Connection timed out. Check Wi-Fi and the laptop firewall.')

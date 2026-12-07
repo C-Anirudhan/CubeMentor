@@ -5,7 +5,7 @@ import logging
 import time
 
 from .cube import SOLVED, inverse, shortest_recovery, turn
-from .cv_engine import BASE, Calibration, Tracker, classify_cpu, patches, reconstruct
+from .cv_engine import BASE, Calibration, Tracker, classify_cpu, detect, reconstruct
 
 LOG = logging.getLogger(__name__)
 MAX_BYTES = 3 * 1024**3
@@ -40,6 +40,7 @@ class Session:
         self.guide_job = None
         self.recovery_job = None
         self.last_guide = 0
+        self.overlay = None
 
     def load(self, moves):
         self.revision += 1
@@ -124,13 +125,15 @@ class Session:
 
     async def guide(self, frame, stamp, revision, calibration):
         try:
-            samples = await asyncio.to_thread(patches, frame)
+            samples, overlay = await asyncio.to_thread(detect, frame, self.palette)
             if self.phase != "ready" or revision != self.revision:
                 return
+            self.overlay = overlay
             if calibration:
                 calibration.observe(samples)
                 return
             move = self.tracker.observe(classify_cpu(samples, self.palette), round(stamp*1000))
+            overlay["lastMove"] = " ".join(move["turns"]) if move else (self.observed[-1] if self.observed else "")
             if not move:
                 return
             self.revision += 1

@@ -46,12 +46,24 @@ export default function CameraHUD({
     [aspect, setAspect] = useState(4 / 3)
   const video = useRef<HTMLVideoElement>(null),
     connected = !!studio?.connected && online
+  const [tracking, setTracking] = useState<{ dots: number[][]; locked: boolean; box?: number[]; faces?: {name:string;at:number[];support:number}[];lastMove?:string }>({
+    dots: [],
+    locked: false,
+  })
   useEffect(() => {
     if (!connected) setShow(false)
   }, [connected])
   useEffect(() => {
     if (!show || !connected) return
     const pc = new RTCPeerConnection({ iceServers: [] })
+    const feedback = pc.createDataChannel('stickers', { ordered: true, maxRetransmits: 0 })
+    let expiry: ReturnType<typeof setTimeout>
+    feedback.onmessage = ({ data }) => {
+      if (disposed) return
+      clearTimeout(expiry)
+      setTracking(JSON.parse(data))
+      expiry = setTimeout(() => setTracking({ dots: [], locked: false }), 350)
+    }
     let disposed = false,
       id = ''
     const release = (s: string) => {
@@ -89,6 +101,8 @@ export default function CameraHUD({
     })
     return () => {
       disposed = true
+      clearTimeout(expiry)
+      setTracking({ dots: [], locked: false })
       pc.close()
       if (id) release(id)
     }
@@ -117,7 +131,28 @@ export default function CameraHUD({
                     setAspect(e.currentTarget.videoWidth / e.currentTarget.videoHeight)
                   }
                 />
-                <img src="/guide.svg" alt="Sticker alignment guide" />
+                <svg
+                  aria-label="Detected cube stickers"
+                  viewBox="0 0 1000 1000"
+                  preserveAspectRatio="none"
+                >
+                  {tracking.box && <rect x={tracking.box[0]*1000} y={tracking.box[1]*1000}
+                    width={(tracking.box[2]-tracking.box[0])*1000} height={(tracking.box[3]-tracking.box[1])*1000}
+                    fill="none" stroke="#86efac" strokeWidth="4"/>}
+                  {tracking.faces?.map((f,i)=><text key={i} x={1000*f.at[0]} y={1000*f.at[1]-12}
+                    fontSize="38" fill="white" stroke="#111" strokeWidth="4" paintOrder="stroke">{f.name} {Math.round(100*f.support)}%</text>)}
+                  {tracking.lastMove && <text x="18" y="54" fontSize="44" fill="white" stroke="#111" strokeWidth="5" paintOrder="stroke">Last {tracking.lastMove}</text>}
+                  {tracking.dots.map(([x, y], i) => (
+                    <ellipse
+                      key={i}
+                      cx={1000 * x}
+                      cy={1000 * y}
+                      rx={5}
+                      ry={5 * aspect}
+                      fill={tracking.locked ? '#bafa77' : '#ffd273'}
+                    />
+                  ))}
+                </svg>
               </div>
             ) : (
               <div className="camera-rest">
@@ -136,7 +171,13 @@ export default function CameraHUD({
               {show ? <EyeOff /> : <Eye />}
               {show ? 'Hide live video' : 'Show live video'}
             </button>
-            <p className="secondary">{studio?.hint}</p>
+            <p className="secondary">
+              {studio?.phase === 'solving'
+                ? 'Recording solve in RAM'
+                : studio?.phase === 'ready'
+                  ? studio.hint
+                  : 'Camera connected'}
+            </p>
           </>
         ) : (
           <>
@@ -228,8 +269,8 @@ export default function CameraHUD({
               </button>
             </div>
             <p>
-              Align a solved cube with the guide. Rotate it to show all six colors during the five-second
-              scan.
+              Hold a solved cube anywhere in view. Rotate it to show all six colors during the
+              five-second scan.
             </p>
             {remaining > 0 ? (
               <div className="scan-clock">{remaining.toFixed(1)} s</div>

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import contextlib
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -44,6 +45,7 @@ class Studio:
         self.hardware = hardware()
         self.peers = {}
         self.source = None
+        self.feedback = {}
         self.latest = None
         self.changed = asyncio.Event()
         self.received = 0
@@ -55,12 +57,15 @@ class Studio:
 
     def clear_source(self, pc):
         if self.source is pc:
+            self.session.overlay = None
+            self.session.revision += 1
             self.source, self.latest, self.fps = None, None, 0
             self.changed.set()
             self.session.fail_capture("The phone disconnected during capture.")
 
     async def consume(self, track, pc):
         count, epoch = 0, time.perf_counter()
+        sent = None
         try:
             while self.source is pc:
                 frame = await track.recv()
@@ -71,6 +76,13 @@ class Studio:
                 self.changed.set()
                 self.changed = asyncio.Event()
                 self.session.on_frame(frame, now)
+                overlay = self.session.overlay if self.session.phase == "ready" else None
+                if overlay is not sent:
+                    sent = overlay
+                    message = json.dumps(overlay or {"dots": [], "locked": False})
+                    for channel in self.feedback.values():
+                        if channel.readyState == "open" and not channel.bufferedAmount:
+                            channel.send(message)
                 count += 1
                 if now - epoch >= 1:
                     self.fps = round(count/(now - epoch))
@@ -81,6 +93,7 @@ class Studio:
             self.clear_source(pc)
 
     async def close(self, peer_id):
+        self.feedback.pop(peer_id, None)
         pc = self.peers.pop(peer_id, None)
         if pc:
             self.clear_source(pc)
@@ -161,11 +174,6 @@ class Offer(BaseModel):
 @app.get("/mobile")
 async def mobile():
     return FileResponse(ROOT / "mobile_cam.html")
-
-
-@app.get("/guide.svg")
-async def guide_svg():
-    return FileResponse(ROOT.parent / "public" / "guide.svg")
 
 
 @app.get("/cube.svg")
@@ -253,6 +261,11 @@ async def offer(role: Literal["mobile", "preview"], data: Offer, request: Reques
         studio.source = pc
     else:
         pc.addTrack(Preview(studio))
+
+    @pc.on("datachannel")
+    def feedback(channel):
+        if channel.label == "stickers":
+            studio.feedback[peer_id] = channel
 
     @pc.on("track")
     def on_track(track):
