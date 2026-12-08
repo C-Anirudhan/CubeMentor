@@ -35,6 +35,15 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # the physical sticker centers. 1.0 is the old size.
 POSE_GRID_SCALE = 1.12
 POSE_BOX_PAD = 0.025
+
+# YORO-to-pose geometry refinement.
+# best.pt gives the stable coarse U/F/R planes; YORO sticker centers then
+# refine each plane so projected 3x3 cells sit on the physical stickers.
+REFINE_MIN_MATCHES = 5
+REFINE_MAX_CORNER_SHIFT = 0.24
+REFINE_MAX_AREA_RATIO = 1.65
+REFINE_MIN_AREA_RATIO = 0.58
+REFINE_EMA = 0.68
 # Normalize a slice plus its center rotation to two opposite outer turns.
 TRANSITIONS = [(m,) for m in PERMS] + [
     (a + suffix, b + other) for a, b in (("R", "L"), ("U", "D"), ("B", "F"))
@@ -513,46 +522,66 @@ def yoro_sticker_quads(stickers, box=None):
 
 
 def fuse_yoro_probabilities(fallback, grids, stickers, width, height):
-    """Make YORO color detections primary while retaining HSV/Lab for missed tiles."""
+    """Use YORO as primary sticker/color evidence on the refined 27-cell geometry."""
     probabilities = np.asarray(fallback, dtype=np.float32).copy()
     if not stickers:
         return StickerLabels(probabilities)
 
-    # Each detected sticker is assigned to at most one projected 3x3 cell.
     candidates = []
     for face_index, grid in grids:
         absolute = grid * np.float32([width, height])
+
+        # Characteristic spacing for this projected face.
+        hdist = [
+            np.linalg.norm(absolute[r*3+c+1] - absolute[r*3+c])
+            for r in range(3) for c in range(2)
+        ]
+        vdist = [
+            np.linalg.norm(absolute[(r+1)*3+c] - absolute[r*3+c])
+            for r in range(2) for c in range(3)
+        ]
+        spacing = max(6.0, float(np.median(hdist + vdist)))
+
         for cell, point in enumerate(absolute):
             global_index = face_index * 9 + cell
-            best = None
-            for n, sticker in enumerate(stickers):
-                distance = float(np.linalg.norm(point - sticker["center"]))
-                radius = max(4.0, .75 * np.sqrt(sticker["area"]))
-                inside = cv2.pointPolygonTest(sticker["quad"], tuple(map(float, point)), False) >= 0
-                if inside or distance <= radius:
-                    rank = distance / radius - (.35 if inside else 0)
-                    if best is None or rank < best[0]:
-                        best = (rank, n)
-            if best is not None:
-                candidates.append((best[0], global_index, best[1]))
+            for sid, sticker in enumerate(stickers):
+                center = np.asarray(sticker["center"], dtype=np.float32)
+                distance = float(np.linalg.norm(point - center))
+                if distance > .58 * spacing:
+                    continue
 
+                inside = cv2.pointPolygonTest(
+                    sticker["quad"], tuple(map(float, point)), False
+                ) >= 0
+
+                rank = (
+                    distance / spacing
+                    - (.28 if inside else 0.0)
+                    - .10 * float(sticker["confidence"])
+                )
+                candidates.append((rank, global_index, sid))
+
+    # Globally assign one sticker to one logical cell.
     used_cells, used_stickers = set(), set()
     for _, index, sticker_id in sorted(candidates):
         if index in used_cells or sticker_id in used_stickers:
             continue
+
         used_cells.add(index)
         used_stickers.add(sticker_id)
+
         sticker = stickers[sticker_id]
-        conf = float(np.clip(sticker["confidence"], .45, .98))
+        conf = float(np.clip(sticker["confidence"], .45, .985))
         target = sticker["color"]
+
         yoro_p = np.full(6, (1.0 - conf) / 5.0, dtype=np.float32)
         yoro_p[target] = conf
-        # Detection class is primary; HSV/Lab only contributes a small stabilizer.
-        probabilities[index] = .85 * yoro_p + .15 * probabilities[index]
+
+        # YORO remains the primary color source; HSV/Lab is only fallback/stabilizer.
+        probabilities[index] = .90 * yoro_p + .10 * probabilities[index]
         probabilities[index] /= probabilities[index].sum()
 
     return StickerLabels(probabilities)
-
 
 
 
@@ -839,13 +868,179 @@ def _order_faces_geometrically(faces):
     ]
 
 
+
+_REFINED_FACE_CACHE = {}
+
+
+def _face_grid_pixels(quad, grid_scale=1.0):
+    """Project the canonical 3x3 cell centers into image pixels."""
+    transform = cv2.getPerspectiveTransform(
+        UNIT, np.asarray(quad, dtype=np.float32)
+    )
+    grid = .5 + (GRID - .5) * float(grid_scale)
+    return cv2.perspectiveTransform(grid[None], transform)[0]
+
+
+def _face_margin(quad):
+    """Pixel tolerance around a coarse pose face for accepting YORO stickers."""
+    quad = np.asarray(quad, dtype=np.float32)
+    area = max(1.0, abs(float(cv2.contourArea(quad))))
+    return max(8.0, 0.12 * np.sqrt(area))
+
+
+def _match_yoro_to_face(quad, stickers, grid_scale):
+    """Match YORO sticker centers to the nearest unique 3x3 cells of one pose face."""
+    if not stickers:
+        return []
+
+    quad = np.asarray(quad, dtype=np.float32)
+    grid = _face_grid_pixels(quad, grid_scale)
+    margin = _face_margin(quad)
+
+    # Estimate a characteristic cell spacing from the current projected grid.
+    horizontal = [
+        np.linalg.norm(grid[r*3+c+1] - grid[r*3+c])
+        for r in range(3) for c in range(2)
+    ]
+    vertical = [
+        np.linalg.norm(grid[(r+1)*3+c] - grid[r*3+c])
+        for r in range(2) for c in range(3)
+    ]
+    spacing = max(8.0, float(np.median(horizontal + vertical)))
+
+    candidates = []
+    for sid, sticker in enumerate(stickers):
+        center = np.asarray(sticker["center"], dtype=np.float32)
+
+        # Allow points slightly outside the coarse face because best.pt geometry
+        # is deliberately only the initialization.
+        signed = cv2.pointPolygonTest(
+            quad, tuple(map(float, center)), True
+        )
+        if signed < -margin:
+            continue
+
+        distances = np.linalg.norm(grid - center, axis=1)
+        cell = int(np.argmin(distances))
+        d = float(distances[cell])
+
+        # Do not let a sticker from a neighboring face hijack this face.
+        if d > 0.72 * spacing:
+            continue
+
+        # Lower rank is better. Confidence is a small tie-breaker.
+        rank = d / spacing - 0.15 * float(sticker["confidence"])
+        candidates.append((rank, cell, sid, center))
+
+    # Enforce one sticker per logical cell and one cell per sticker.
+    matches = []
+    used_cells, used_stickers = set(), set()
+    for rank, cell, sid, center in sorted(candidates, key=lambda x: x[0]):
+        if cell in used_cells or sid in used_stickers:
+            continue
+        used_cells.add(cell)
+        used_stickers.add(sid)
+        matches.append((cell, sid, center))
+    return matches
+
+
+def _refine_face_quad(face_index, quad, stickers, grid_scale):
+    """Refine one best.pt face using YORO sticker centers via RANSAC homography."""
+    quad = np.asarray(quad, dtype=np.float32)
+    matches = _match_yoro_to_face(quad, stickers, grid_scale)
+
+    if len(matches) < REFINE_MIN_MATCHES:
+        return quad, len(matches), False
+
+    cells = np.asarray([m[0] for m in matches], dtype=np.int32)
+    dst = np.asarray([m[2] for m in matches], dtype=np.float32)
+
+    # Canonical logical coordinates for the matched 3x3 cells.
+    src_grid = .5 + (GRID - .5) * float(grid_scale)
+    src = src_grid[cells].astype(np.float32)
+
+    face_area = max(1.0, abs(float(cv2.contourArea(quad))))
+    threshold = max(2.0, 0.045 * np.sqrt(face_area))
+
+    H, inliers = cv2.findHomography(src, dst, cv2.RANSAC, threshold)
+    if H is None or inliers is None or int(inliers.sum()) < REFINE_MIN_MATCHES:
+        return quad, len(matches), False
+
+    refined = cv2.perspectiveTransform(UNIT[None], H)[0].astype(np.float32)
+    if not cv2.isContourConvex(refined):
+        return quad, len(matches), False
+
+    refined_area = abs(float(cv2.contourArea(refined)))
+    ratio = refined_area / face_area
+    if not (REFINE_MIN_AREA_RATIO <= ratio <= REFINE_MAX_AREA_RATIO):
+        return quad, len(matches), False
+
+    # Reject implausible jumps from the coarse best.pt geometry.
+    diag = max(
+        np.linalg.norm(quad[0] - quad[2]),
+        np.linalg.norm(quad[1] - quad[3]),
+        1.0,
+    )
+
+    # Corner correspondence can be rotated by the homography. Choose the cyclic
+    # ordering nearest to the original pose face before checking displacement.
+    candidates = [np.roll(refined, shift, axis=0) for shift in range(4)]
+    refined = min(
+        candidates,
+        key=lambda q: float(np.mean(np.linalg.norm(q - quad, axis=1))),
+    )
+    shift = float(np.max(np.linalg.norm(refined - quad, axis=1)))
+    if shift > REFINE_MAX_CORNER_SHIFT * diag:
+        return quad, len(matches), False
+
+    # Temporal EMA reduces jitter while still letting the grid follow cube motion.
+    previous = _REFINED_FACE_CACHE.get(face_index)
+    if previous is not None:
+        refined = (
+            REFINE_EMA * refined +
+            (1.0 - REFINE_EMA) * previous
+        ).astype(np.float32)
+
+    _REFINED_FACE_CACHE[face_index] = refined.copy()
+    return refined, int(inliers.sum()), True
+
+
+def refine_pose_slots_with_yoro(slots, stickers, grid_scale):
+    """Snap best.pt's three moving faces onto YORO's physical sticker centers."""
+    if not slots:
+        _REFINED_FACE_CACHE.clear()
+        return [], {}
+
+    refined_slots = []
+    diagnostics = {}
+
+    active = set()
+    for face_index, quad in slots:
+        active.add(face_index)
+        refined, matched, changed = _refine_face_quad(
+            face_index, quad, stickers, grid_scale
+        )
+        refined_slots.append((face_index, refined))
+        diagnostics["UFR"[face_index]] = {
+            "matched": int(matched),
+            "refined": bool(changed),
+        }
+
+    # Drop stale temporal geometry for faces no longer visible.
+    for key in list(_REFINED_FACE_CACHE):
+        if key not in active:
+            _REFINED_FACE_CACHE.pop(key, None)
+
+    return refined_slots, diagnostics
+
+
 @torch.inference_mode()
 def detect(frame, base, grid_scale=1.):
     bgr = frame.to_ndarray(format="bgr24")
     h, w = bgr.shape[:2]
 
     # Keep enough source resolution for YORO sticker detection while preserving
-    # the same coordinate space for both models.
+    # the same coordinate system for both models.
     scale = min(1.0, 960 / max(h, w))
     if scale < 1:
         bgr = cv2.resize(
@@ -860,15 +1055,21 @@ def detect(frame, base, grid_scale=1.):
     else:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-    # Geometry comes ONLY from the original custom pose model.
+    # 1) best.pt: stable coarse whole-cube geometry.
     pose_box, pose_confidence = pose_cube_box(bgr)
-    slots = pose_face_slots(bgr, pose_box)
+    coarse_slots = pose_face_slots(bgr, pose_box)
 
-    # YORO is now sticker/color-only. Its face predictions are ignored.
+    # 2) yoro.pt: sticker centers + sticker colors.
     _, yoro_confidence, _, stickers = yoro_observations(bgr)
 
-    # Slightly expand the 3x3 sampling grid inside each best.pt-derived face.
+    # 3) Refine each coarse face so its projected 3x3 cells align to actual
+    # YORO sticker centers. YORO is still the primary color classifier.
     effective_grid_scale = float(grid_scale) * POSE_GRID_SCALE
+    slots, refine_info = refine_pose_slots_with_yoro(
+        coarse_slots,
+        stickers,
+        effective_grid_scale,
+    )
 
     confidence = (
         pose_confidence
@@ -876,7 +1077,7 @@ def detect(frame, base, grid_scale=1.):
         else yoro_confidence
     )
 
-    return sample_faces(
+    samples, overlay = sample_faces(
         hsv,
         slots,
         base,
@@ -885,6 +1086,11 @@ def detect(frame, base, grid_scale=1.):
         effective_grid_scale,
         yoro_stickers=stickers,
     )
+    overlay["faceRefinement"] = refine_info
+    overlay["coarseGeometrySource"] = "best.pt" if coarse_slots else "none"
+    overlay["geometrySource"] = "best.pt+yoro-refine" if slots else "none"
+    overlay["stickerSource"] = "yoro.pt"
+    return samples, overlay
 
 
 def sample_grid(hsv, quad, grid_scale=1., x_offset=0.):
@@ -966,6 +1172,7 @@ def sample_faces(hsv, slots, base, box, model_conf, grid_scale, yoro_stickers=No
         "geometrySource": "best.pt" if len(slots) else "none",
         "stickerSource": "yoro.pt",
         "gridScale": float(grid_scale),
+        "assignedFaceCount": len(slots),
         "locked": bool(any(c >= 0 for c in centers) and locked)
     }
 
@@ -1228,228 +1435,459 @@ def path_events(path):
 
 
 class Tracker:
+    """Direct evidence tracker for live turns.
+
+    Vision is intentionally untouched. For each readable frame we compare the
+    current committed state against its legal successors using the full 27x6
+    probability observation. A move is committed only after repeated evidence.
+    """
+
+    MIN_KNOWN = 20
+    MIN_MATCHES = 19
+    CONFIRM_FRAMES = 2
+
+    # Probability-score thresholds. `Observation.scores()` returns summed
+    # log-likelihood, so larger (less negative) is better.
+    MOVE_GAIN = 0.85
+    RUNNER_MARGIN = 0.45
+
+    # Strong absolute-state recovery for the one state we know uniquely:
+    # SOLVED. This lets the tracker recover after an earlier false move.
+    SOLVED_RESYNC_MATCHES = 25
+    SOLVED_RESYNC_FRAMES = 2
+
     def __init__(self, initial):
         self.state = initial
-        self.beam = [Hypothesis(initial,0,None)]
+        self.beam = [Hypothesis(initial, 0, None)]
         self.orientation = ""
         self.started = False
         self.pending = None
+        self.pending_turns = ()
         self.count = 0
         self.last_match = None
         self.hint = "Looking for cube faces."
         self.gap = False
         self.first_ms = 0
 
-    def _event(self, turns, ms):
-        """Return one authoritative move event after self.state has been updated."""
+        self._solved_count = 0
+
+    def _event(self, turns, ms, *, resync=False):
         return {
             "turns": tuple(turns),
             "ms": int(ms),
-            # Expose the committed 54-sticker state as JSON-safe integers too.
-            # Existing callers that only use turns/ms remain compatible.
             "state": list(self.state),
+            "resync": bool(resync),
         }
 
-    def _startup_successor(self, obs, current_matches):
-        """Find a strong single-turn successor when the initial lock was missed."""
-        candidates = []
-        states = []
+    @staticmethod
+    def _evidence(obs, states):
+        """Return arrays of likelihood scores and hard-match counts."""
+        if isinstance(states, (bytes, bytearray)):
+            packed = np.frombuffer(states, np.uint8)[None]
+        else:
+            packed = np.frombuffer(b"".join(states), np.uint8).reshape(-1, 54)
+        return obs.scores(packed)
 
+    def _commit(self, state, turns, ms):
+        self.state = state
+        self.last_match = ms
+        self.pending = None
+        self.pending_turns = ()
+        self.count = 0
+        self.gap = False
+        self.beam = [Hypothesis(self.state, 0, None)]
+        return self._event(turns, self.first_ms)
+
+    def _try_solved_resync(self, obs, ms, prefix):
+        """Recover from tracker drift when the camera clearly sees SOLVED."""
+        solved_scores, solved_matches = self._evidence(obs, SOLVED)
+        matched = int(solved_matches[0])
+
+        if matched < self.SOLVED_RESYNC_MATCHES:
+            self._solved_count = 0
+            return None
+
+        # If already solved, this is just a stable frame.
+        if self.state == SOLVED:
+            self._solved_count = 0
+            self.started = True
+            self.last_match = ms
+            self.hint = prefix + "Matched SOLVED"
+            return None
+
+        self._solved_count += 1
+        if self._solved_count < self.SOLVED_RESYNC_FRAMES:
+            self.hint = prefix + f"Confirming SOLVED resync ({matched} matches)"
+            return "pending"
+
+        self._solved_count = 0
+        self.state = SOLVED
+        self.started = True
+        self.pending = None
+        self.pending_turns = ()
+        self.count = 0
+        self.gap = False
+        self.last_match = ms
+        self.beam = [Hypothesis(SOLVED, 0, None)]
+        self.hint = prefix + f"Resynced to SOLVED ({matched} matches)"
+        return self._event((), ms, resync=True)
+
+    def _successor_candidates(self, bridge=False):
+        """Build current + legal one-turn successors (plus two-turn bridge after gaps)."""
+        states = [self.state]
+        turns = [()]
+
+        # Standard individual face turns are the primary live candidates.
         for move in PERMS:
-            state = apply((move,), self.state)
-            candidates.append(move)
-            states.append(state)
+            states.append(apply((move,), self.state))
+            turns.append((move,))
 
-        if not states:
-            return None, None, 0
+        # If frames were unreadable, allow a short two-turn jump.
+        if bridge:
+            seen = set(states)
+            for a in PERMS:
+                for b in PERMS:
+                    if a[0] == b[0]:
+                        continue
+                    state = apply((a, b), self.state)
+                    if state in seen:
+                        continue
+                    seen.add(state)
+                    states.append(state)
+                    turns.append((a, b))
 
-        packed = np.frombuffer(b"".join(states), np.uint8).reshape(-1, 54)
-        _, matches = obs.scores(packed)
-        best = int(np.argmax(matches))
-        matched = int(matches[best])
-
-        # Require the successor to explain at least two more visible stickers
-        # than the current state, using the same 20/27 confidence gate as normal tracking.
-        if matched < 20 or matched - int(current_matches) < 2:
-            return None, None, matched
-
-        return candidates[best], states[best], matched
+        return states, turns
 
     def observe(self, labels, ms):
         probabilities = getattr(labels, "probabilities", None)
         if probabilities is None:
             values = np.asarray(labels)
-            if values.shape == (27,6):
+            if values.shape == (27, 6):
                 probabilities = values
             else:
-                # Also accept hard observations from legacy callers.
-                probabilities = np.full((27,6),.002)
-                probabilities[np.arange(27), values.clip(0,5)] = .99
-                probabilities[values < 0] = 1/6
+                probabilities = np.full((27, 6), .002, dtype=np.float32)
+                probabilities[np.arange(27), values.clip(0, 5)] = .99
+                probabilities[values < 0] = 1 / 6
 
         obs = Observation(probabilities)
         self.orientation = ORIENTATIONS.get(obs.centers, self.orientation)
-        prefix = f"{obs.known}/27 stickers \u00b7 "
+        prefix = f"{obs.known}/27 stickers · "
 
-        if not obs.usable or obs.known < 20:
-            self.pending, self.count, self.gap = None,0,True
-            self.hint = prefix + "Need compatible centers and 20 known stickers"
+        if not obs.usable or obs.known < self.MIN_KNOWN:
+            self.pending = None
+            self.pending_turns = ()
+            self.count = 0
+            self.gap = True
+            self._solved_count = 0
+            self.hint = prefix + f"Need compatible centers and {self.MIN_KNOWN} known stickers"
             return None
 
-        current = int(obs.scores(np.frombuffer(self.state,np.uint8)[None])[1][0])
+        # First, absolute recovery from a clearly solved physical cube.
+        solved = self._try_solved_resync(obs, ms, prefix)
+        if solved == "pending":
+            return None
+        if solved is not None:
+            return solved
 
-        # Startup behavior:
-        # 1. If the camera sees the expected initial state, lock normally.
-        # 2. If the user already performed the first scramble move, test every
-        #    legal single-turn successor and recover that move instead of waiting
-        #    forever for the old state to reappear.
+        states, turns = self._successor_candidates(bridge=self.gap)
+        scores, matches = self._evidence(obs, states)
+
+        order = np.argsort(-scores)
+        best_i = int(order[0])
+        second_i = int(order[1]) if len(order) > 1 else best_i
+
+        best_state = states[best_i]
+        best_turns = turns[best_i]
+        best_score = float(scores[best_i])
+        best_matches = int(matches[best_i])
+
+        current_score = float(scores[0])
+        current_matches = int(matches[0])
+        runner_score = float(scores[second_i])
+
+        gain = best_score - current_score
+        margin = best_score - runner_score
+
+        # Initial lock: accept the supplied initial state when it agrees well.
         if not self.started:
-            if current >= 20:
+            if current_matches >= self.MIN_MATCHES:
                 self.started = True
                 self.last_match = ms
-                self.pending, self.count = None, 0
-                self.beam = [Hypothesis(self.state,0,None)]
-                self.hint = prefix + "Matched starting state"
-                return None
-
-            move, successor, matched = self._startup_successor(obs, current)
-            if move is None:
-                self.pending, self.count = None, 0
-                self.hint = prefix + f"Looking for starting state or first move ({matched} best matches)"
-                return None
-
-            if self.pending != successor:
-                self.pending = successor
+                self.pending = None
+                self.pending_turns = ()
                 self.count = 0
-                self.first_ms = ms
-
-            self.count += 1
-            if self.count < 2:
-                self.hint = prefix + f"Confirming first move {move}"
+                self.gap = False
+                self.hint = prefix + f"Matched starting state ({current_matches} matches)"
                 return None
 
-            # Commit before emitting. This keeps tracker.state, scramble progress,
-            # and the virtual cube synchronized to the exact same transition.
-            self.state = successor
+            # Otherwise, the first move may already have happened. Use the same
+            # successor decision path below.
+
+        # No move: current state is still the best explanation.
+        if best_i == 0:
             self.started = True
-            self.last_match = ms
-            self.pending, self.count = None, 0
+            self.pending = None
+            self.pending_turns = ()
+            self.count = 0
             self.gap = False
-            self.beam = [Hypothesis(self.state,0,None)]
-            self.hint = prefix + f"Detected first move {move}, {matched} matches"
-            return self._event((move,), self.first_ms)
-
-        new = advance(self.beam,obs,ms,16,bridge=self.gap,live=True)
-        if not new:
-            self.pending, self.count, self.gap = None, 0, True
-            self.hint = prefix + "No valid transition candidate"
+            self.last_match = ms
+            self.hint = prefix + (
+                "Matched SOLVED" if self.state == SOLVED
+                else f"Matched current state ({current_matches} matches)"
+            )
             return None
 
-        winner = new[0]
-        matched = int(obs.scores(np.frombuffer(winner.state,np.uint8)[None])[1][0])
-
-        # A fast pair can occur between two individually clear frames. Try
-        # the wider transition set before treating the observation as noise.
-        if matched < 20 and not self.gap:
-            bridged = advance(self.beam,obs,ms,16,bridge=True,live=True)
-            if bridged:
-                new = bridged
-                winner = new[0]
-                matched = int(obs.scores(np.frombuffer(winner.state,np.uint8)[None])[1][0])
-
-        self.gap = False
-        self.beam = new
-
-        if matched < 20 or winner.state == self.state or matched-current < 2:
-            self.count, self.pending = 0,None
-            if matched < 20:
-                self.hint = prefix + f"Rejected: {matched} matches"
-                self.gap = True
-            elif winner.state == self.state:
-                self.last_match = ms
-                self.hint = prefix + ("Matched SOLVED" if self.state == SOLVED else "Matched current state")
-            else:
-                self.hint = prefix + "Turn improves fewer than two stickers"
+        if best_matches < self.MIN_MATCHES:
+            self.pending = None
+            self.pending_turns = ()
+            self.count = 0
+            self.gap = True
+            self.hint = prefix + f"Rejected candidate: {best_matches} matches"
             return None
 
-        if self.pending != winner.state:
-            self.count, self.pending, self.first_ms = 0,winner.state,ms
+        if gain < self.MOVE_GAIN:
+            self.pending = None
+            self.pending_turns = ()
+            self.count = 0
+            self.hint = prefix + (
+                f"Candidate weak: {' '.join(best_turns)} · "
+                f"ΔL={gain:.2f}"
+            )
+            return None
+
+        if margin < self.RUNNER_MARGIN:
+            self.pending = None
+            self.pending_turns = ()
+            self.count = 0
+            self.hint = prefix + (
+                f"Ambiguous: {' '.join(best_turns)} · margin={margin:.2f}"
+            )
+            return None
+
+        # Require the exact same resulting state on consecutive readable frames.
+        if self.pending != best_state:
+            self.pending = best_state
+            self.pending_turns = best_turns
+            self.count = 0
+            self.first_ms = ms
 
         self.count += 1
-        if self.count < 2 or (len(new)>1 and -new[1].score < 2):
-            self.hint = prefix + "Confirming turn"
+        if self.count < self.CONFIRM_FRAMES:
+            self.hint = prefix + (
+                f"Confirming {' '.join(best_turns)} · "
+                f"{best_matches} matches · ΔL={gain:.2f}"
+            )
             return None
 
-        moves = tuple(m for event in path_events(winner.path) for m in event.turns)
+        self.started = True
 
-        if len(moves) == 2 and moves not in TRANSITIONS:
-            # Expose one scramble waypoint at a time while keeping the internal
-            # beam ready to confirm the second move.
-            first, second = moves
-            self.state = apply((first,), self.state)
-            tail = MovePath(None,(second,),ms,1)
-            self.beam = [
-                Hypothesis(winner.state,0,tail),
-                Hypothesis(self.state,-2,None)
-            ]
-            self.pending, self.count = winner.state,1
+        # If a two-turn bridge was necessary, expose the first physical move
+        # first so the scramble pointer advances one waypoint at a time.
+        if len(best_turns) == 2:
+            first, second = best_turns
+            intermediate = apply((first,), self.state)
+
+            self.state = intermediate
             self.last_match = ms
+            self.pending = best_state
+            self.pending_turns = (second,)
+            self.count = 1
+            self.gap = False
+            self.beam = [Hypothesis(self.state, 0, None)]
             self.hint = prefix + f"Detected {first}; confirming {second}"
             return self._event((first,), self.first_ms)
 
-        # Normal committed transition. Update state FIRST, then return the event,
-        # so any session/frontend consumer sees the new cube state immediately.
-        self.state = winner.state
-        self.last_match = ms
-        self.count, self.pending = 0,None
-        self.beam = [Hypothesis(self.state,0,None)]
-        self.hint = prefix + f"Detected {' '.join(moves)}, {matched} matches"
-        return self._event(moves, self.first_ms)
+        move = best_turns[0]
+        self.hint = prefix + (
+            f"Detected {move} · {best_matches} matches · ΔL={gain:.2f}"
+        )
+        return self._commit(best_state, (move,), ms)
 
 
 def reconstruct(frames: deque, scramble, base, duration, progress, grid_scale=1.):
-    """Forward Viterbi beam with a known initial state and a hard final-state constraint."""
+    """Reconstruct the best observed move path, even when the solve is incomplete.
+
+    The reconstruction is always returned when enough readable observations
+    exist. A run is marked verified only when its replay reaches SOLVED.
+    Unverified/unsolved runs are explicitly marked as ineligible for metrics
+    and saving so the UI/session layer can show them for debugging without
+    treating them as valid solves.
+    """
     total = len(frames)
     observations = []
+
+    # Reconstruction replays old video frames; do not let live-session temporal
+    # vision state bleed into the replay.
+    _PROB_HISTORY.clear()
+    _REFINED_FACE_CACHE.clear()
+    global _LAST_SLOT_IDS
+    _LAST_SLOT_IDS = None
+
     try:
         while frames:
             probs, stamps = [], []
             for _ in range(min(16, len(frames))):
                 ms, frame = frames.popleft()
                 if ms <= duration:
-                    # Use YORO for reconstruction too. The old implementation
-                    # extracted HSV patches here and classified them later.
                     _, overlay = detect(frame, base, grid_scale)
-                    probs.append(np.asarray(overlay["probabilities"], dtype=np.float32))
+                    probs.append(
+                        np.asarray(
+                            overlay["probabilities"],
+                            dtype=np.float32
+                        )
+                    )
                     stamps.append(ms)
                 del frame
+
             if probs:
                 observations.extend(zip(stamps, probs))
-            progress(round(80*(total-len(frames))/max(1,total)))
+
+            progress(
+                round(
+                    75 * (total - len(frames)) / max(1, total)
+                )
+            )
     finally:
         frames.clear()
 
-    usable = [(i,ms,o) for i,(ms,p) in enumerate(observations)
-              if (o := Observation(p)).usable]
-    if not usable or duration-usable[-1][1]>650:
-        raise ValueError("No readable final cube state.")
-    final = usable[-1][2]
-    solved_matches = final.scores(np.frombuffer(SOLVED,np.uint8)[None])[1][0]
-    if solved_matches < 20 or solved_matches < final.known-1:
-        raise ValueError("The final observation does not support SOLVED.")
-    beam = [Hypothesis(apply(scramble),0,None)]
+    usable = [
+        (i, ms, obs)
+        for i, (ms, probabilities) in enumerate(observations)
+        if (obs := Observation(probabilities)).usable
+    ]
+
+    if not usable:
+        raise ValueError("No readable cube observations were recorded.")
+
+    # Do not require the very last video frame itself to be readable. A hand may
+    # cover the cube immediately after the timer stops. Keep the last readable
+    # state and report how far it is from the recording end.
+    last_readable_ms = usable[-1][1]
+    final_gap_ms = max(0, int(duration - last_readable_ms))
+
+    # Evaluate a short tail of readable frames against SOLVED. This is diagnostic
+    # only; reconstruction is allowed to continue even when the cube is unsolved.
+    tail = usable[-min(8, len(usable)):]
+    solved_tail = []
+    for _, ms, obs in tail:
+        score, matches = obs.scores(
+            np.frombuffer(SOLVED, np.uint8)[None]
+        )
+        solved_tail.append({
+            "ms": int(ms),
+            "score": float(score[0]),
+            "matches": int(matches[0]),
+            "known": int(obs.known),
+        })
+
+    best_solved_tail = max(
+        solved_tail,
+        key=lambda item: (
+            item["matches"],
+            item["score"],
+        ),
+    )
+    tail_median_matches = float(
+        np.median([item["matches"] for item in solved_tail])
+    )
+
+    # A visual solved hint is useful for diagnostics, but it is NOT used as a
+    # hard endpoint constraint. Mathematical replay below is authoritative.
+    visually_solved = (
+        best_solved_tail["matches"] >= 23
+        and tail_median_matches >= 21
+    )
+
+    # Forward Viterbi from the known scrambled state. Unlike the old code, the
+    # final observation is not forced to SOLVED. This lets us reconstruct and
+    # display partial/incorrect solves for debugging.
+    beam = [Hypothesis(apply(scramble), 0, None)]
     previous = -1
-    for n,(i,ms,obs) in enumerate(usable):
-        endpoint = SOLVED if n == len(usable)-1 else None
-        beam = advance(beam,obs,ms,64,bridge=i>previous+1,endpoint=endpoint)
-        if not beam:
-            raise ValueError("No observed path from the scramble to SOLVED.")
+
+    for n, (i, ms, obs) in enumerate(usable):
+        gap = i > previous + 1
+        next_beam = advance(
+            beam,
+            obs,
+            ms,
+            96,
+            bridge=gap,
+            endpoint=None,
+        )
+
+        # If one noisy observation temporarily kills every hypothesis, keep the
+        # previous beam and continue. The next clear frame may recover the path.
+        if next_beam:
+            beam = next_beam
+
         previous = i
-        progress(80+round(20*(n+1)/len(usable)))
+        progress(
+            75 + round(25 * (n + 1) / len(usable))
+        )
+
+    if not beam:
+        raise ValueError("No reconstruction hypotheses survived the recording.")
+
+    # Choose the best surviving hypothesis. The beam is normalized after each
+    # advance, so index 0 is the strongest current path.
+    winner = beam[0]
+
     moves = []
-    for event in path_events(beam[0].path):
-        for i,token in enumerate(event.turns):
-            moves.append({"move":token,"ms":event.ms,"stm":int(i==0 or event.turns not in TRANSITIONS)})
-    if not moves or apply([m["move"] for m in moves],apply(scramble)) != SOLVED:
-        raise ValueError("Move replay did not reach the solved state.")
+    for event in path_events(winner.path):
+        for i, token in enumerate(event.turns):
+            moves.append({
+                "move": token,
+                "ms": int(event.ms),
+                "stm": int(i == 0 or event.turns not in TRANSITIONS),
+            })
+
+    initial_state = apply(scramble)
+    tokens = [move["move"] for move in moves]
+    replay_state = apply(tokens, initial_state) if tokens else initial_state
+    solved = replay_state == SOLVED
+
+    # Add run-level status to every move record. Existing UI code that only reads
+    # move/ms/stm remains compatible, while newer code can exclude unsolved runs
+    # from metrics/persistence using these fields.
+    status = "SOLVED" if solved else "UNSOLVED"
+    for move in moves:
+        move["reconstructionStatus"] = status
+        move["solved"] = bool(solved)
+        move["verified"] = bool(solved)
+        move["metricsEligible"] = bool(solved)
+        move["saveEligible"] = bool(solved)
+
+    # If no moves were reconstructed, still return one non-move status record so
+    # the UI can show a completed reconstruction result instead of an exception.
+    # Consumers should ignore records whose `move` is None when rendering turns.
+    if not moves:
+        moves.append({
+            "move": None,
+            "ms": int(last_readable_ms),
+            "stm": 0,
+            "reconstructionStatus": status,
+            "solved": bool(solved),
+            "verified": bool(solved),
+            "metricsEligible": bool(solved),
+            "saveEligible": bool(solved),
+        })
+
+    # Attach diagnostics to the final record. This makes the reason visible to
+    # the reconstruction UI without changing the existing return type (list).
+    moves[-1]["finalObservation"] = {
+        "bestSolvedMatches": int(best_solved_tail["matches"]),
+        "bestSolvedKnown": int(best_solved_tail["known"]),
+        "medianSolvedMatches": round(tail_median_matches, 2),
+        "visuallySolved": bool(visually_solved),
+        "finalReadableGapMs": int(final_gap_ms),
+    }
+
+    if not solved:
+        moves[-1]["warning"] = (
+            "UNSOLVED: reconstruction shown for testing only; "
+            "exclude this run from metrics and do not save it."
+        )
+
+    progress(100)
     return moves
+
