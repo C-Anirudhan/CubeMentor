@@ -1238,6 +1238,42 @@ class Tracker:
         self.last_match = None
         self.hint = "Looking for cube faces."
         self.gap = False
+        self.first_ms = 0
+
+    def _event(self, turns, ms):
+        """Return one authoritative move event after self.state has been updated."""
+        return {
+            "turns": tuple(turns),
+            "ms": int(ms),
+            # Expose the committed 54-sticker state as JSON-safe integers too.
+            # Existing callers that only use turns/ms remain compatible.
+            "state": list(self.state),
+        }
+
+    def _startup_successor(self, obs, current_matches):
+        """Find a strong single-turn successor when the initial lock was missed."""
+        candidates = []
+        states = []
+
+        for move in PERMS:
+            state = apply((move,), self.state)
+            candidates.append(move)
+            states.append(state)
+
+        if not states:
+            return None, None, 0
+
+        packed = np.frombuffer(b"".join(states), np.uint8).reshape(-1, 54)
+        _, matches = obs.scores(packed)
+        best = int(np.argmax(matches))
+        matched = int(matches[best])
+
+        # Require the successor to explain at least two more visible stickers
+        # than the current state, using the same 20/27 confidence gate as normal tracking.
+        if matched < 20 or matched - int(current_matches) < 2:
+            return None, None, matched
+
+        return candidates[best], states[best], matched
 
     def observe(self, labels, ms):
         probabilities = getattr(labels, "probabilities", None)
@@ -1250,31 +1286,80 @@ class Tracker:
                 probabilities = np.full((27,6),.002)
                 probabilities[np.arange(27), values.clip(0,5)] = .99
                 probabilities[values < 0] = 1/6
+
         obs = Observation(probabilities)
         self.orientation = ORIENTATIONS.get(obs.centers, self.orientation)
         prefix = f"{obs.known}/27 stickers \u00b7 "
+
         if not obs.usable or obs.known < 20:
             self.pending, self.count, self.gap = None,0,True
             self.hint = prefix + "Need compatible centers and 20 known stickers"
             return None
-        current = obs.scores(np.frombuffer(self.state,np.uint8)[None])[1][0]
+
+        current = int(obs.scores(np.frombuffer(self.state,np.uint8)[None])[1][0])
+
+        # Startup behavior:
+        # 1. If the camera sees the expected initial state, lock normally.
+        # 2. If the user already performed the first scramble move, test every
+        #    legal single-turn successor and recover that move instead of waiting
+        #    forever for the old state to reappear.
         if not self.started:
-            self.started = current >= 20
-            if self.started:
+            if current >= 20:
+                self.started = True
                 self.last_match = ms
-            self.hint = prefix + ("Matched starting state" if self.started else "Show the starting cube state")
-            return None
+                self.pending, self.count = None, 0
+                self.beam = [Hypothesis(self.state,0,None)]
+                self.hint = prefix + "Matched starting state"
+                return None
+
+            move, successor, matched = self._startup_successor(obs, current)
+            if move is None:
+                self.pending, self.count = None, 0
+                self.hint = prefix + f"Looking for starting state or first move ({matched} best matches)"
+                return None
+
+            if self.pending != successor:
+                self.pending = successor
+                self.count = 0
+                self.first_ms = ms
+
+            self.count += 1
+            if self.count < 2:
+                self.hint = prefix + f"Confirming first move {move}"
+                return None
+
+            # Commit before emitting. This keeps tracker.state, scramble progress,
+            # and the virtual cube synchronized to the exact same transition.
+            self.state = successor
+            self.started = True
+            self.last_match = ms
+            self.pending, self.count = None, 0
+            self.gap = False
+            self.beam = [Hypothesis(self.state,0,None)]
+            self.hint = prefix + f"Detected first move {move}, {matched} matches"
+            return self._event((move,), self.first_ms)
+
         new = advance(self.beam,obs,ms,16,bridge=self.gap,live=True)
+        if not new:
+            self.pending, self.count, self.gap = None, 0, True
+            self.hint = prefix + "No valid transition candidate"
+            return None
+
         winner = new[0]
-        matched = obs.scores(np.frombuffer(winner.state,np.uint8)[None])[1][0]
+        matched = int(obs.scores(np.frombuffer(winner.state,np.uint8)[None])[1][0])
+
         # A fast pair can occur between two individually clear frames. Try
         # the wider transition set before treating the observation as noise.
         if matched < 20 and not self.gap:
-            new = advance(self.beam,obs,ms,16,bridge=True,live=True)
-            winner = new[0]
-            matched = obs.scores(np.frombuffer(winner.state,np.uint8)[None])[1][0]
+            bridged = advance(self.beam,obs,ms,16,bridge=True,live=True)
+            if bridged:
+                new = bridged
+                winner = new[0]
+                matched = int(obs.scores(np.frombuffer(winner.state,np.uint8)[None])[1][0])
+
         self.gap = False
         self.beam = new
+
         if matched < 20 or winner.state == self.state or matched-current < 2:
             self.count, self.pending = 0,None
             if matched < 20:
@@ -1286,30 +1371,40 @@ class Tracker:
             else:
                 self.hint = prefix + "Turn improves fewer than two stickers"
             return None
+
         if self.pending != winner.state:
             self.count, self.pending, self.first_ms = 0,winner.state,ms
+
         self.count += 1
         if self.count < 2 or (len(new)>1 and -new[1].score < 2):
             self.hint = prefix + "Confirming turn"
             return None
+
         moves = tuple(m for event in path_events(winner.path) for m in event.turns)
+
         if len(moves) == 2 and moves not in TRANSITIONS:
-            # The live session advances one scramble waypoint per event.
-            # Expose the intermediate state first; confirm the second turn
-            # against the following frame before advancing the next waypoint.
+            # Expose one scramble waypoint at a time while keeping the internal
+            # beam ready to confirm the second move.
             first, second = moves
             self.state = apply((first,), self.state)
             tail = MovePath(None,(second,),ms,1)
-            self.beam = [Hypothesis(winner.state,0,tail),Hypothesis(self.state,-2,None)]
+            self.beam = [
+                Hypothesis(winner.state,0,tail),
+                Hypothesis(self.state,-2,None)
+            ]
             self.pending, self.count = winner.state,1
             self.last_match = ms
             self.hint = prefix + f"Detected {first}; confirming {second}"
-            return {"turns":(first,), "ms":self.first_ms}
-        self.state, self.last_match = winner.state,ms
+            return self._event((first,), self.first_ms)
+
+        # Normal committed transition. Update state FIRST, then return the event,
+        # so any session/frontend consumer sees the new cube state immediately.
+        self.state = winner.state
+        self.last_match = ms
         self.count, self.pending = 0,None
         self.beam = [Hypothesis(self.state,0,None)]
         self.hint = prefix + f"Detected {' '.join(moves)}, {matched} matches"
-        return {"turns":moves, "ms":self.first_ms}
+        return self._event(moves, self.first_ms)
 
 
 def reconstruct(frames: deque, scramble, base, duration, progress, grid_scale=1.):
