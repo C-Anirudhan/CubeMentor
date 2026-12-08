@@ -116,6 +116,32 @@ export default function CameraHUD({
       if (id) release(id)
     }
   }, [show, connected])
+  const [gridDraft, setGridDraft] = useState<number | null>(null)
+  const queuedScale = useRef<number | null>(null)
+  const savingScale = useRef(false)
+  async function adjustGrid(value: number) {
+    setGridDraft(value)
+    queuedScale.current = value
+    if (savingScale.current) return
+    savingScale.current = true
+    try {
+      while (queuedScale.current !== null) {
+        const scale = queuedScale.current
+        queuedScale.current = null
+        await api('grid-scale', { scale })
+      }
+    } catch (e) {
+      queuedScale.current = null
+      setGridDraft(null)
+      setError(e instanceof Error ? e.message : 'Grid adjustment failed.')
+    } finally {
+      savingScale.current = false
+    }
+  }
+  useEffect(() => {
+    if (studio?.gridScale === gridDraft && !savingScale.current) setGridDraft(null)
+  }, [studio, gridDraft])
+  const scale = gridDraft ?? studio?.gridScale ?? 1
   const remaining = studio?.calibrationRemaining ?? 0
   const [startingScan, setStartingScan] = useState(false)
   async function calibrate() {
@@ -276,6 +302,12 @@ export default function CameraHUD({
           <Focus />
           Calibrate cube colors
         </button>
+        <label className="mx-4 mb-4 block text-xs">
+          Grid Scale <span className="float-right tabular-nums">{scale.toFixed(2)}&times;</span>
+          <input type="range" className="mt-2 w-full" min="0.85" max="1.15" step="0.01"
+            value={scale} disabled={!online || studio?.phase !== 'ready'}
+            onChange={(event) => void adjustGrid(Number(event.target.value))} />
+        </label>
       </section>
       {modal && (
         <div className="backdrop">

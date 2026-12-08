@@ -34,6 +34,7 @@ export type Studio = {
   hint: string
   percent: number
   result: { verified: boolean; moves: Move[]; reason: string } | null
+  gridScale: number
   calibrationRemaining: number
   calibrationNote: string
   calibrated: boolean

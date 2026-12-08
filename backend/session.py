@@ -27,6 +27,7 @@ class Session:
         self.calibration = None
         self.calibration_until = 0
         self.calibration_note = ""
+        self.grid_scale = 1.0
         self.palette = BASE.copy()
         self.calibrated = False
         self.frames = deque()
@@ -125,8 +126,9 @@ class Session:
 
     async def guide(self, frame, stamp, revision, calibration):
         try:
-            samples, overlay = await asyncio.to_thread(detect, frame, self.palette)
-            if self.phase != "ready" or revision != self.revision:
+            scale = self.grid_scale
+            samples, overlay = await asyncio.to_thread(detect, frame, self.palette, scale)
+            if self.phase != "ready" or revision != self.revision or scale != self.grid_scale:
                 return
             overlay["stamp"] = stamp
             self.overlay = overlay
@@ -189,7 +191,7 @@ class Session:
             loop = asyncio.get_running_loop()
             def progress(percent):
                 loop.call_soon_threadsafe(setattr, self, "percent", percent)
-            moves = await asyncio.to_thread(reconstruct, frames, self.scramble, self.palette.copy(), duration, progress)
+            moves = await asyncio.to_thread(reconstruct, frames, self.scramble, self.palette.copy(), duration, progress, self.grid_scale)
             self.result = {"verified": True, "moves": moves, "reason": ""}
         except ValueError as exc:
             self.result = {"verified": False, "moves": [], "reason": str(exc)}
@@ -202,9 +204,9 @@ class Session:
 
     def status(self):
         return {"phase": self.phase, "id": self.id, "scramble": " ".join(self.scramble),
-                "observed": " ".join(self.observed), "completed": self.progress, "recovery": self.recovery,
+                "orientation": self.tracker.orientation, "observed": " ".join(self.observed), "completed": self.progress, "recovery": self.recovery,
                 "hint": self.tracker.hint, "percent": self.percent, "result": self.result,
-                "calibrated": self.calibrated, "calibrationNote": self.calibration_note,
+                "gridScale": self.grid_scale, "calibrated": self.calibrated, "calibrationNote": self.calibration_note,
                 "calibrationRemaining": max(0, self.calibration_until - time.perf_counter()) if self.calibration else 0,
                 "bufferMiB": round(self.size / 1024**2), "problem": self.problem,
                 "clock": time.perf_counter()*1000, "start": self.start*1000}

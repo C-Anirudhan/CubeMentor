@@ -9,7 +9,7 @@ import numpy as np
 from backend.cube import SOLVED, VIEWS, PERMS, apply, inverse, shortest_recovery, turn
 from backend.cv_engine import (BASE, UNIT, Calibration, Tracker, classify_batch,
                                classify_cpu, cv2, detect, patches, reconstruct, box_faces,
-                               draw_sticker_dots, MARKER_BGR, cube_box, sample_grid)
+                               draw_sticker_dots, MARKER_BGR, cube_box, sample_grid, sticker_bounds)
 from backend.session import Session
 
 
@@ -52,22 +52,21 @@ class VisionTests(unittest.TestCase):
             actual = preview[round(y * 360), round(x * 480)]
             np.testing.assert_equal(actual, MARKER_BGR[color] if color >= 0 else [125]*3)
 
-    def test_turn_requires_88_percent_and_three_consecutive_frames(self):
+    def test_turn_requires_twenty_matches_and_two_consecutive_frames(self):
         tracker = Tracker(SOLVED)
         indices = VIEWS[(0, 2, 1)]
         tracker.observe(np.frombuffer(SOLVED, np.uint8)[indices], 0)
         changed = np.frombuffer(turn(SOLVED, "U"), np.uint8)[indices].astype(int)
         changed[[0, 1]] = -1
-        changed[[2, 3, 5]] = 3
+        changed[[2, 3, 5, 6, 7]] = 3
         self.assertIsNone(tracker.observe(changed, 20))
         noisy = changed.copy()
-        noisy[6] = 3
+        noisy[8] = 3
         self.assertIsNone(tracker.observe(noisy, 40))
-        self.assertIn("Rejected: 21 matches", tracker.hint)
+        self.assertIn("Rejected: 19 matches", tracker.hint)
         self.assertIsNone(tracker.observe(changed, 60))
-        self.assertIsNone(tracker.observe(changed, 80))
-        self.assertEqual(tracker.observe(changed, 100), {"turns": ("U",), "ms": 60})
-        self.assertIn("22 matches", tracker.hint)
+        self.assertEqual(tracker.observe(changed, 80), {"turns": ("U",), "ms": 60})
+        self.assertIn("20 matches", tracker.hint)
 
     def test_brief_reverse_and_two_sticker_improvement(self):
         tracker = Tracker(SOLVED)
@@ -75,18 +74,17 @@ class VisionTests(unittest.TestCase):
         solved = np.frombuffer(SOLVED, np.uint8)[view].astype(int)
         changed = np.frombuffer(turn(SOLVED, "U"), np.uint8)[view].astype(int)
         tracker.observe(solved, 0)
-        for ms in (20, 40, 60):
+        for ms in (20, 40):
             event = tracker.observe(changed, ms)
         self.assertEqual(event["turns"], ("U",))
         weak = solved.copy()
-        weak[np.flatnonzero(solved != changed)[2:]] = -1
+        weak[np.flatnonzero(solved != changed)[1:]] = -1
         for ms in (80, 100, 120):
             self.assertIsNone(tracker.observe(weak, ms))
-            self.assertIn("fewer than three", tracker.hint)
-        for ms, labels in [(140, solved), (160, solved), (180, changed),
-                           (200, solved), (220, solved)]:
+            self.assertIn("fewer than two", tracker.hint)
+        for ms, labels in [(140, solved), (180, changed), (200, solved)]:
             self.assertIsNone(tracker.observe(labels, ms))
-        self.assertEqual(tracker.observe(solved, 240), {"turns": ("U'",), "ms": 200})
+        self.assertEqual(tracker.observe(solved, 220), {"turns": ("U'",), "ms": 200})
 
     def test_glare_skin_and_purple_patch_medians(self):
         colors = np.uint8([*BASE, [12, 96, 195], [148, 210, 170]])
@@ -101,8 +99,8 @@ class VisionTests(unittest.TestCase):
         image = np.zeros((300, 400, 3), np.uint8)
         box = [47, 23, 247, 223]
         faces = box_faces(image, box)
-        expected = np.float32([[147, 23], [239, 71], [143, 115], [55, 71],
-                               [143, 215], [59, 175], [235, 175]])
+        expected = np.float32([[147, 23], [247, 71], [143, 115], [47, 71],
+                               [143, 223], [47, 175], [247, 175]])
         np.testing.assert_allclose(faces, expected[[[0,1,2,3], [3,2,4,5], [2,1,6,4]]])
         junction = np.array([146, 118])
         for endpoint in expected[[1, 4, 3]]:
@@ -112,6 +110,17 @@ class VisionTests(unittest.TestCase):
         np.testing.assert_equal(refined[0,2], refined[1,1])
         np.testing.assert_equal(refined[0,2], refined[2,0])
         np.testing.assert_equal(refined[2, 1:], faces[2, 1:])
+
+    def test_tight_bounds_and_adjustable_grid(self):
+        hsv = np.zeros((100, 100, 3), np.uint8)
+        hsv[15:85, 10:90] = BASE[2]
+        hsv[:8] = [12, 96, 195]
+        hsv[93:] = [148, 210, 170]
+        self.assertEqual(sticker_bounds(hsv, [0,0,100,100], BASE), [10,15,90,85])
+        for scale in (.85, 1., 1.15):
+            _, points = sample_grid(hsv, UNIT * 100, scale)
+            np.testing.assert_allclose(points[4], [.5, .5])
+            np.testing.assert_allclose(points[[0,8], 0], [.5-.32*scale, .5+.32*scale], atol=1e-6)
 
     def test_detector_requests_only_cube_boxes(self):
         from types import SimpleNamespace
@@ -139,7 +148,7 @@ class VisionTests(unittest.TestCase):
                 if ms:
                     self.assertEqual(labels[9:18].tolist(), [1]*3 + [2]*6)
                 event = tracker.observe(labels, ms*20)
-                self.assertEqual(event, {"turns": ("U",), "ms": 20} if ms == 3 else None)
+                self.assertEqual(event, {"turns": ("U",), "ms": 20} if ms == 2 else None)
             # Change the visible center colors with a regrip: screen labels stay fixed.
             _, overlay = detect(render(SOLVED, (2, 3, 1)), BASE)
             self.assertEqual([f["name"] for f in overlay["faces"]], ["U", "F", "R"])
@@ -173,7 +182,7 @@ class VisionTests(unittest.TestCase):
         self.assertIsNone(tracker.observe(changed, 20))
         self.assertIsNone(tracker.observe(changed, 40))
         self.assertIsNone(tracker.observe(changed, 60))
-        self.assertIn("21 known", tracker.hint)
+        self.assertIn("20 known", tracker.hint)
         self.assertEqual(tracker.state, initial)
 
     def test_free_motion_regrip_and_occlusion(self):
@@ -196,7 +205,7 @@ class VisionTests(unittest.TestCase):
             if (labels >= 0).sum() >= 21:
                 self.assertEqual(tracker.last_match, index*80)
             else:
-                self.assertIn("21 known", tracker.hint)
+                self.assertIn("20 known", tracker.hint)
                 self.assertNotEqual(tracker.last_match, index*80)
             tracker.observe(np.full(27,-1),index*80+20)
         empty,overlay = detect(VideoFrame.from_ndarray(np.zeros_like(img),format="bgr24"),BASE)

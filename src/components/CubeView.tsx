@@ -5,9 +5,29 @@ import {
   type ExperimentalMillisecondTimestamp as Timestamp,
 } from 'cubing/twisty'
 
+// App supplies canonical face turns followed by the current whole-cube pose.
+// Express every turn in the displayed frame so it can animate with that pose in place.
+function liveTimeline(setup: string) {
+  const tokens = setup.trim().split(/\s+/).filter(Boolean)
+  const moves = tokens.filter(token => !/^[xyz]/.test(token))
+  const rotations = tokens.slice(moves.length)
+  const cycles: Record<string, string> = { x: 'FUBD', y: 'RFLB', z: 'URDL' }
+  const alg = moves.map(move => {
+    let face = move[0]
+    for (const rotation of rotations) {
+      const cycle = cycles[rotation[0]]
+      const index = cycle.indexOf(face)
+      const steps = rotation.endsWith("'") ? 3 : rotation.endsWith('2') ? 2 : 1
+      if (index >= 0) face = cycle[(index + steps) % 4]
+    }
+    return face + move.slice(1)
+  }).join(' ')
+  return { moves, orientation: rotations.join(' '), alg }
+}
+
 export default function CubeView({
   setup,
-  alg = '',
+  alg,
   position = 0,
 }: {
   setup: string
@@ -16,6 +36,7 @@ export default function CubeView({
 }) {
   const host = useRef<HTMLDivElement>(null),
     player = useRef<TwistyPlayer>()
+  const previousMoves = useRef<string[] | null>(null)
   const times = useRef<number[]>([]),
     pos = useRef(position)
   const [problem, setProblem] = useState('')
@@ -52,6 +73,27 @@ export default function CubeView({
     if (!p) return
     let active = true
     times.current = []
+    if (alg === undefined) {
+      const live = liveTimeline(setup)
+      const previous = previousMoves.current
+      const appended = previous !== null && previous.length < live.moves.length &&
+        previous.every((token, index) => token === live.moves[index])
+      previousMoves.current = live.moves
+      p.pause()
+      p.experimentalSetupAlg = live.orientation
+      p.alg = live.alg
+      if (appended) {
+        p.tempoScale = 4
+        p.experimentalModel.indexer.get().then(indexer => {
+          if (!active) return
+          p.timestamp = indexer.indexToMoveStartTimestamp(previous.length as Leaf)
+          p.play()
+        }).catch(() => { if (active) setProblem('The live move could not be animated.') })
+      } else {
+        p.timestamp = 'end'
+      }
+      return () => { active = false }
+    }
     p.experimentalSetupAlg = setup
     p.alg = alg
     p.timestamp = 'start'

@@ -62,6 +62,10 @@ export default function App() {
     onDelete: app.remove,
   }
   const synced = studio?.scramble === app.scramble
+  const liveOrientation = clock.phase === 'ready' && studio?.phase === 'ready' &&
+    'orientation' in studio && typeof studio.orientation === 'string' ? studio.orientation : ''
+  // Observed moves are in the cube's canonical frame. Rotate the completed pattern for display.
+  const cubeSetup = paired && synced ? [studio!.observed, liveOrientation].filter(Boolean).join(' ') : app.scramble
   return (
     <>
       <header className="topbar">
@@ -160,7 +164,7 @@ export default function App() {
                 origin={clock.origin}
                 last={clock.last}
                 press={app.press}
-                setup={paired && synced ? studio!.observed : app.scramble}
+                setup={cubeSetup}
                 connected={paired}
                 disabled={!app.scramble || app.generating || !!studio?.calibrationRemaining}
               />

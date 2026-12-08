@@ -219,6 +219,22 @@ async def scramble(data: Scramble, request: Request):
     return s.status()
 
 
+class GridScale(BaseModel):
+    scale: float = Field(ge=.85, le=1.15)
+
+
+@app.post("/api/grid-scale")
+async def set_grid_scale(data: GridScale, request: Request):
+    session = request.app.state.studio.session
+    if session.phase != "ready":
+        raise HTTPException(409, "Adjust the grid before inspection.")
+    if session.grid_scale != data.scale:
+        session.grid_scale = data.scale
+        session.tracker.pending = None
+        session.tracker.count = 0
+    return {"gridScale": session.grid_scale}
+
+
 @app.post("/api/calibrate")
 async def calibrate(request: Request):
     studio = request.app.state.studio
